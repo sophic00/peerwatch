@@ -9,7 +9,6 @@ docs/spec/protocol.md §7, and (optionally) verify they are current.
 from __future__ import annotations
 
 import argparse
-import re
 import sys
 from pathlib import Path
 
@@ -49,6 +48,32 @@ def load_yaml(path: Path) -> dict:
         return yaml.safe_load(fh)
 
 
+def _split_flow_map(body: str) -> list[str]:
+    """Split top-level comma-separated YAML flow-map entries, respecting quotes."""
+    parts: list[str] = []
+    cur: list[str] = []
+    in_quote = False
+    escaped = False
+    for ch in body:
+        if escaped:
+            cur.append(ch)
+            escaped = False
+        elif ch == "\\" and in_quote:
+            cur.append(ch)
+            escaped = True
+        elif ch == '"':
+            in_quote = not in_quote
+            cur.append(ch)
+        elif ch == "," and not in_quote:
+            parts.append("".join(cur))
+            cur = []
+        else:
+            cur.append(ch)
+    if cur:
+        parts.append("".join(cur))
+    return parts
+
+
 def _fallback_load(path: Path) -> dict:
     """Parse the flow-map subset without PyYAML."""
     text = path.read_text()
@@ -71,14 +96,14 @@ def _fallback_load(path: Path) -> dict:
             in_item = False
             body = buf[3:-1]
             entry = {}
-            for part in re.split(r",\s*(?=[a-z_]+:)", body):
+            for part in _split_flow_map(body):
                 if ":" not in part:
                     continue
                 k, v = part.split(":", 1)
                 k = k.strip()
                 v = v.strip()
-                if v.startswith('"') and v.endswith('"'):
-                    v = v[1:-1]
+                if v.startswith('"') and v.endswith('"') and len(v) >= 2:
+                    v = v[1:-1].replace('\\"', '"').replace("\\\\", "\\")
                 entry[k] = v
             if "id" in entry:
                 out["messages"].append(entry)
