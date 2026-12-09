@@ -21,9 +21,9 @@ and logs only.
 ## 1. `BYE` codes (protocol, `PW_`)
 
 `BYE` is signed and sent on `control` before closing a connection
-([protocol.md](protocol.md) §7.1). A clean `BYE(PW_NORMAL)` prunes the peer
-from the active roster immediately. Closing without `BYE` is treated as a
-crash (`IceFailed` / `ConsentExpired`).
+([protocol.md](protocol.md) §7.1). A clean `BYE(PW_NORMAL)` is gossiped as a
+signed CRDT record and prunes the peer from the eligible voter set immediately.
+Closing without `BYE` is treated as a crash (`IceFailed` / `ConsentExpired`).
 
 | Code | Name | When | Reconnectable? |
 |---:|---|---|---|
@@ -40,17 +40,19 @@ crash (`IceFailed` / `ConsentExpired`).
 | 10 | `PW_ENVELOPE_TOO_LARGE` | exceeds negotiated `max_message_size` | yes |
 | 11 | `PW_CBOR_INVALID` | non-canonical CBOR or depth/size limit failure | no |
 | 12 | `PW_TIMEOUT` | keepalive or handshake timeout | yes |
-| 13 | `PW_HOST_LOST` | stream abandoned after host loss without takeover | yes |
+| 13 | `PW_HOST_LOST` | stream stopped at frontier after host disconnect (Pause & Drain) | yes |
 | 14 | `PW_STREAM_REPLACED` | a newer stream took the lease | n/a |
 | 15 | `PW_MODE_MISMATCH` | collaborative-only message sent in democratic room | no (strike) |
 | 16 | `PW_INTERNAL` | local fault | yes |
+| 17 | `PW_GOVERNANCE_FAULT` | conflicting valid certificates/leases or voter equivocation | no (strike) |
 
 ### 1.1 Misbehaviour vs normal faults
 
 Only `PW_PROTOCOL_VIOLATION`, `PW_AUTHORITY_VIOLATION`, `PW_CBOR_INVALID`,
-`PW_MODE_MISMATCH`, and repeated `PW_ENVELOPE_TOO_LARGE` / `PW_RATE_LIMITED`
-feed the strike ladder (§5). Network drops (`IceFailed`, `ConsentExpired`) and
-`PW_TIMEOUT` are never strikes.
+`PW_MODE_MISMATCH`, `PW_GOVERNANCE_FAULT`, and repeated
+`PW_ENVELOPE_TOO_LARGE` / `PW_RATE_LIMITED` feed the strike ladder (§5).
+Network drops (`IceFailed`, `ConsentExpired`) and `PW_TIMEOUT` are never
+strikes.
 
 ---
 
@@ -94,9 +96,8 @@ Codes 100–599 are local-only and MUST NOT travel on the wire.
 | 103 | `L_PLAYER_QUOTA` | `QuotaExceededError` | `Evict` then retry once |
 | 104 | `L_PLAYER_DECODE` | decoder fault mid-stream | seek to segment start, retry once |
 | 105 | `L_PLAYER_SEEK_FAILED` | seek did not settle | snap to nearest keyframe |
-| 106 | `L_PLAYER_MPV_EXITED` | mpv process exited unexpectedly | respawn once |
-| 107 | `L_PLAYER_MPV_IPC` | mpv JSON-RPC socket fault | reconnect/respawn |
-| 108 | `L_PLAYER_AUTOPLAY_BLOCKED` | browser requires click gesture | show "Click to watch" overlay |
+| 106–107 | *(reserved)* | reserved for v2 external player adapters | — |
+| 108 | `L_PLAYER_AUTOPLAY_BLOCKED` | browser requires click gesture for unmuted `play()` | show "Click to join / unmute" overlay |
 | 109 | `L_PLAYER_APPEND_TIMEOUT` | no `updateend` within 10 s | pause & recreate `SourceBuffer` |
 
 ### 3.2 Storage (`L_STORE_*`)
@@ -155,8 +156,8 @@ pub enum DisconnectReason {
 }
 ```
 
-`IceFailed` and `ConsentExpired` trigger the host-loss path when the lost peer
-is the current Host; they never add strikes.
+`IceFailed` and `ConsentExpired` trigger the Pause & Drain host-loss path when
+the lost peer is the current Host; they never add strikes.
 
 ---
 
@@ -164,9 +165,9 @@ is the current Host; they never add strikes.
 
 | Evidence | Action |
 |---|---|
-| Bad `BLOCK` Merkle proof or wrong block length | **instant local ban** |
+| Cryptographically invalid `BLOCK` Merkle proof or wrong exact byte length for a known immutable `(stream, seg, block)` | **instant local ban** (stale/unsolicited/cancelled `BLOCK` frames dropped safely with zero strikes) |
 | `PW_AUTH_FAILED` or invalid Ed25519 envelope signature | **instant local ban** |
-| `PW_AUTHORITY_VIOLATION`, `PW_PROTOCOL_VIOLATION`, `PW_CBOR_INVALID`, `PW_MODE_MISMATCH` | strike; **3 strikes = local ban** |
+| `PW_AUTHORITY_VIOLATION`, `PW_PROTOCOL_VIOLATION`, `PW_CBOR_INVALID`, `PW_MODE_MISMATCH`, `PW_GOVERNANCE_FAULT` | halt faulted round/term (if governance fault) + strike; **3 strikes = local ban** |
 | `PW_RATE_LIMITED`, `PW_ENVELOPE_TOO_LARGE` | throttle; 3 in 60 s = strike |
 | `IceFailed`, `ConsentExpired`, timeouts | reliability score decay only |
 

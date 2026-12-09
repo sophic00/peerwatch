@@ -22,15 +22,18 @@ formats live in [protocol.md](../spec/protocol.md) §6.
 Why segment-aligned integrity beats fixed unaligned pieces:
 
 - **Exact byte boundaries**: MSE `appendBuffer(segment_bytes)` requires zero
-  box scanning; mpv HTTP range serving maps byte offsets via a simple prefix
-  sum of `SegmentEntry.byte_len`.
+  box scanning, and both browser OPFS and native atomic segment files map each
+  segment cleanly to `[0..byte_len]`.
 - **Zero cross-segment coupling**: seeking, evicting, and live transcoding all
   operate on independent segments.
 - **Tiny manifests**: a 2-hour film is ~1,800 segments (~100 KiB total manifest,
   ~4 chunks) whether the stream is 2 Mbps SD or 100 GB 4K.
-- **Low Merkle overhead**: a 4 MB 1080p segment has 128 blocks → 7 sibling
-  hashes (224 B per 32 KiB block = **0.68%**); a 10 MB 4K segment has 320
-  blocks → 9 hashes (288 B = **0.88%**).
+- **Low Merkle overhead & single-read proofs**: a 4 MB 1080p segment has 128
+  blocks → 7 sibling hashes (224 B per 32 KiB block = **0.68%**); a 10 MB 4K
+  segment has 320 blocks → 9 hashes (288 B = **0.88%**). Persisting each
+  segment's BLAKE3 leaf hashes alongside the segment (and caching hot leaf
+  trees in RAM) lets peers serve verified Merkle proofs from disk/OPFS with a
+  single 32 KiB read rather than re-hashing the whole 4–10 MiB segment.
 
 ---
 
@@ -97,30 +100,51 @@ scheduler respects aggregate SCTP backpressure (`TransportBackpressure`, pausing
 `Data`/`Bulk` sends above 256 KiB and resuming below 128 KiB) so upload/request
 queues never bufferbloat `SYNC` on `control`.
 
-### 3.4 Hedging, `CANCEL`, and endgame
+### 3.4 Request lifecycle, credits, `NOT_HAVE`, hedging, `CANCEL`, and endgame
 
-- **Hedged requests**: if a requested block does not arrive within `μ_i + 3σ_i`,
-  re-request from another candidate, send `CANCEL` to peer `i`, and decay
-  `θ_i`/`r_i`.
-- **Queue-only `CANCEL` on seek**: intersect existing requests with the new
-  seek window (keep overlap), send `CANCEL` for out-of-window queued requests.
-  Blocks already in flight are still verified and cached if they arrive.
+- **Tagged lifecycle `(req_id, sched_gen)`**: every `REQUEST`, `BLOCK`,
+  `CANCEL`, and `NOT_HAVE` carries `(req_id, sched_gen)`. `pw-core` increments
+  `sched_gen` on seeks and stream switches so in-flight responses from prior
+  epochs are cleanly distinguishable.
+- **Receiver-side queue & credit caps**: every peer enforces bounded per-peer
+  upload credits (`≤ Q` queued blocks per peer) and a global upload queue cap
+  so incoming `REQUEST` floods cannot exhaust RAM or starve honest peers.
+- **Explicit `NOT_HAVE` fast re-scheduling**: if a peer receives a `REQUEST`
+  for a `(seg, block)` it no longer holds (e.g., evicted after its previous
+  `AVAILABILITY`), it replies on `data` with `NOT_HAVE { stream_id, req_id,
+  sched_gen, missing }` so the requester immediately re-schedules from another
+  peer instead of waiting for the `μ_i + 3σ_i` timeout.
+- **Hedged requests**: if a requested block does not arrive within `μ_i + 3σ_i`
+  (and no `NOT_HAVE` arrived), re-request from another candidate, send `CANCEL`
+  matching `(req_id, sched_gen)` to peer `i`, and decay `θ_i`/`r_i`.
+- **Queue-only `CANCEL` on seek**: bump `sched_gen`, intersect existing
+  requests with the new seek window (keep overlap), and send `CANCEL` for
+  out-of-window queued requests. Blocks already in flight are either verified
+  and cached (if still valid) or dropped safely.
 - **Endgame mode**: when >95% of a stream (or the final 1–2 blocks of an urgent
   segment) remains, allow duplicate requests across candidates; first arrival
   wins and losers are cancelled.
 
 ---
 
-## 4. Verification and upload policy
+## 4. Verification, strict blame, and upload policy
 
 ```
-BLOCK arrives
-  → check exact expected length for (seg, block)
-  → BLAKE3("pw-block-v3" || bytes) + Merkle proof vs segment_root
+BLOCK arrives (req_id, sched_gen, seg, block, bytes, proof)
+  → unknown stream / stale sched_gen / cancelled or unsolicited frame?
+      YES → drop safely (zero strikes, zero false-positive bans;
+            optional verify+cache if segment is still known & needed)
+  → known immutable (stream, seg, block):
+      check exact expected length from SegmentEntry.byte_len
+      + BLAKE3("pw-block-v3" || bytes) + Merkle proof vs segment_root
       OK   → store in RAM hot tier immediately (servable now);
-             when all blocks of seg present → PersistSegment to durable store
-      FAIL → drop block; instant local ban of sender (exact, objective)
+             when all blocks of seg present → PersistSegment (bytes + leaf_hashes)
+      FAIL → drop block; instant local ban of sender (strict cryptographic blame)
 ```
+
+Instant local bans apply **only** on a cryptographically invalid Merkle proof
+or wrong exact byte length for a known immutable `(stream_id, seg, block)` —
+never on stale, unsolicited, duplicate, or cancelled frames.
 
 Upload policy allocates bandwidth proportionally to requester score `r_i`,
 capped at `min(target_multiplier × bitrate, measured_upload × 0.8)` (default

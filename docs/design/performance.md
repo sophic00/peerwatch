@@ -28,11 +28,16 @@ manifest transfer drops to **~4 chunks (~100 KiB)** even for a 100 GB 4K file.
 
 ## 2. Supply, fan-out, and BDP pipelining
 
+- **Single-read Merkle proof serving**: persisting per-segment BLAKE3 leaf
+  hashes (`~4–10 KiB/segment`) alongside stored segments (and caching hot leaf
+  trees in RAM) allows building Merkle proofs from disk or OPFS with a single
+  32 KiB read instead of re-reading/re-hashing whole 4–10 MiB segments.
 - **Host uplink de-bottlenecking**: because verified 32 KiB blocks in RAM are
   advertised immediately via `AVAILABILITY.frontier` (no disk `fdatasync`
   stall and no waiting for a full 4 s segment), a receiving peer begins
   re-uploading a block within ~50–100 ms of receiving it. Combined with
-  rarest-first backfill, Host fan-out scales rapidly across the mesh.
+  rarest-first backfill and `NOT_HAVE` fast re-scheduling, Host fan-out scales
+  rapidly across the mesh.
 - **Adaptive pipeline depth**: `Q = clamp(⌈θ̂ · RTT̂ / 32 KiB⌉, 4, 64)`:
   - LAN (1 Gbps × 0.5 ms) → `Q = 4`
   - Broadband (20 Mbps × 30 ms) → `Q = 4`
@@ -47,7 +52,7 @@ manifest transfer drops to **~4 chunks (~100 KiB)** even for a 100 GB 4K file.
 
 | Step | Typical latency |
 |---|---|
-| Invite exchange + stateless relay routing | 100–250 ms |
+| Invite exchange + nonpersistent in-memory relay routing | 100–250 ms |
 | ICE + DTLS (`str0m` ↔ WebRTC) | 0.5–2.5 s |
 | `HELLO`/`AUTH` + `STATE_DIGEST`/`STATE_SYNC` | 1–2 RTTs (~100 ms) |
 | `MANIFEST_HEAD` + ~4 chunks (~100 KiB) | 100–250 ms |
@@ -59,7 +64,10 @@ almost immediately.
 
 ---
 
-## 4. Control traffic (16-peer full mesh, 2 h film)
+## 4. Control traffic (staged 8-peer gate → 16-peer full-mesh envelope, 2 h film)
+
+> Scale validation starts with the **8-peer** full mesh (direct + forced-TURN)
+> and unlocks the **16-peer** envelope below after measured soak evidence.
 
 | Message | Rate | Typical size | Originated room-wide |
 |---|---:|---:|---:|

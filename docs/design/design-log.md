@@ -18,10 +18,13 @@ retained, and what was redesigned in v3 (along with rejected alternatives).
 - **D3. Browser main-thread / Worker split**: `RTCPeerConnection` and MSE live
   on the main thread; `pw-core` (WASM), crypto, and OPFS sync handles live in
   a Worker bridged by transferable `ArrayBuffer`s.
-- **D4. Full mesh (5–16 peers)**: lowest latency and simplest topology at
-  watch-party scale; partial mesh deferred past v1.
-- **D5. fMP4 H.264/AAC default (+ unanimous WebM/VP9/Opus)**: broad MSE
-  compatibility plus native `mpv` playback with zero dual distribution.
+- **D4. Full mesh (staged 8-peer gate → 16-peer envelope)**: lowest latency and
+  simplest topology at watch-party scale; validate 8-peer direct + forced-TURN
+  mesh first before unlocking 16-peer ceiling; partial mesh deferred past v1.
+- **D5. Shared normative fMP4 H.264/AAC default (+ unanimous WebM/VP9/Opus)**:
+  broad browser MSE compatibility across both Browser App and Native Daemon
+  local Web UI with zero dual distribution, verified against a shared golden
+  corpus across native `ffmpeg` and browser JS transmux.
 - **D6. Remux when possible, live transcode-ahead otherwise**: lossless copy
   when compatible; throttled live transcode otherwise.
 - **D7. 32 KiB blocks & 4 s keyframe-aligned segments**: 32 KiB block + Merkle
@@ -58,7 +61,7 @@ retained, and what was redesigned in v3 (along with rejected alternatives).
 
 ---
 
-## Part B — v3 Architectural Redesign Decisions (D21–D32)
+## Part B — v3 Architectural Redesign & Component 1–6 Decisions (D21–D38)
 
 ### D21. Collapse 3-level (`Segment / Piece / Block`) → 2-level (`Segment → Block`)
 
@@ -109,18 +112,19 @@ retained, and what was redesigned in v3 (along with rejected alternatives).
   until the joiner appeared in `ROOM_STATE`, which required connecting first),
   and cleartext `room_id` in `InviteEnvelope` defeated relay privacy.
 
-### D25. Option B kicks — drop room-key rotation, epochs, and stateful relay lobby
+### D25. Option B kicks — drop room-key rotation, epochs, and persistent relay lobby
 
-- **Chosen**: one `room_secret` per room, 100% stateless relay (no lobby
-  channel or 24 h retention), honest kick exclusion enforced by verified CRDT
-  `KickCertificate` banlist at signaling and `AUTH`.
+- **Chosen**: one `room_secret` per room, nonpersistent in-memory relay (zero
+  disk DB, zero lobby/history, zero media; bounded queues and rate limits),
+  honest kick exclusion enforced by verified CRDT `KickCertificate` banlist at
+  signaling and `AUTH`.
 - **Rejected**: v2's derived `room_key(e+1) = HKDF(room_key(e), ...)` +
   `REKEY` + `rekey_grace` + stateful `LOBBY_BASIS`.
 - **Why**: v2's own spec admitted a kicked peer holding `room_key(e)` could
   derive `room_key(e+1)` and the new channel from the public lobby, while
   ephemeral DTLS + ephemeral X25519 already provide forward secrecy for all
   data and signaling. Dropping it deletes ~15% of protocol state machines and
-  keeps `pw-relay` purely stateless.
+  keeps `pw-relay` strictly nonpersistent in-memory.
 
 ### D26. Single-signature `AUTH` and local-only block blame
 
@@ -133,25 +137,37 @@ retained, and what was redesigned in v3 (along with rejected alternatives).
   construct in v2. Local blame is already exact and instant over authenticated
   DTLS; room-wide removal uses standard `KICK` proposals.
 
-### D27. Dual room modes (`DEMOCRATIC` + `COLLABORATIVE` / Queue) & active-roster pruning
+### D27. Dual room modes, admitted-minus-`BYE` quorum, and explicit governance faults
 
 - **Chosen**: rooms select `DEMOCRATIC` (vote per video, Host-only controls) or
   `COLLABORATIVE` (shared CRDT queue + `CONTROL_REQ` forwarded through Host).
-  Signed `BYE` prunes departing peers from the active roster before freezing
-  future proposal/takeover snapshots.
-- **Rejected**: democratic-only rooms with permanently stale frozen rosters.
-- **Why**: friends watching multi-episode series want a shared queue and shared
-  pause/seek without losing single-clock sync, and clean departures should not
-  permanently deadlock later takeover quorums.
+  Strict majority (`>50%`) for `PROPOSAL` and `KICK` votes is evaluated over
+  `Admitted \ Banned \ Departed(signed BYE)` derived solely from CRDT signed
+  records. Conflicting valid certificates/leases for the same round/term or
+  voter equivocation halt that round with an explicit governance fault.
+- **Rejected**: proposer-frozen connectivity snapshots (`roster_snapshot`) and
+  silent arrival-order or smallest-hash tie-breaking on conflicting valid
+  certificates/leases.
+- **Why**: proposer-frozen snapshots let a partitioned or malicious proposer
+  cherry-pick a tiny subset to fabricate a "majority", and silent tie-breaking
+  hides equivocation or split-brain authority rather than exposing verifiable
+  evidence to humans.
 
-### D28. Clean 2-step Host takeover (no pre-committed `challenge_commitment`)
+### D28. Host disconnect recovery via Pause & Drain (no automatic host takeover in v1)
 
-- **Chosen**: `TAKEOVER_CLAIM` → optional per-peer `CHALLENGE` /
-  `CHALLENGE_RESPONSE` → majority `TAKEOVER_ACK` → `HOST_LEASE(term+1)`.
-- **Rejected**: embedding `challenge_commitment` inside the initial
-  `TAKEOVER_CLAIM` before challenges are issued.
-- **Why**: fixes v2's causality contradiction while preserving proof of
-  possession and strict-majority split-brain protection.
+- **Chosen**: **Pause & Drain** — when the Host disconnects, peers drain
+  already-buffered verified segments up to the frontier, pause cleanly
+  (`HostLost`), and resume by opening a fresh `PROPOSAL(PLAY_VIDEO)` vote
+  (`DEMOCRATIC`) or advancing/claiming the next queue item (`COLLABORATIVE`).
+  `HostLease` authority is strictly `VoteCertificate | QueueClaim`.
+- **Rejected**: automatic 2-step host takeover (`TakeoverCertificate`,
+  `TAKEOVER_CLAIM`, `TAKEOVER_ACK`, `CHALLENGE`, `CHALLENGE_RESPONSE`) and
+  earlier pre-committed `challenge_commitment` schemes.
+- **Why**: automatic mid-stream takeover cannot rescue an unfinished live
+  transcode whose source file only existed on the lost Host, adds four wire
+  message types plus challenge rate-limiting and split-brain edge cases, and
+  rarely beats simply draining buffered segments and starting a fresh vote or
+  queue item in a 5–16 friend watch party.
 
 ### D29. Switch native WebRTC from `webrtc-rs` to `str0m` + aggregate SCTP pacing
 
@@ -162,34 +178,137 @@ retained, and what was redesigned in v3 (along with rejected alternatives).
   improves browser interop, and aggregate SCTP pacing prevents `data`/`bulk`
   from bufferbloating `SYNC`/`PING` on `control`.
 
-### D30. Drop Tauri from v1 → Native Daemon + Local Web UI (real browser) + `mpv`
+### D30. Option A v1 frontends — Browser Web App + Native Daemon local Web UI & headless seeder
 
-- **Chosen**: two v1 frontends — Browser WASM App and Native Daemon serving the
-  exact same `web/` UI over `127.0.0.1` (plus `--player mpv` / CLI / TUI).
-  Tauri desktop wrapper moves to **v2**.
-- **Rejected**: shipping Tauri/WebKitGTK + GStreamer codec bundling + external
-  mpv fallback in v1.
-- **Why**: eliminates Linux WebKitGTK MSE codec fragmentation and packaging
-  overhead while giving Linux, macOS, and Windows users native disk/ffmpeg
-  power with rock-solid browser HW video decoding.
+- **Chosen**: two v1 frontends sharing `web/` — Browser WASM App (`web/` +
+  `pw-wasm`) and Native Daemon (`peerwatch`) serving `web/` locally over
+  `127.0.0.1` plus `--player headless` seeder mode and `doctor`. External
+  `mpv` playback (and its localhost HTTP range server), CLI room/playback
+  controls, `ratatui` TUI, and Tauri desktop packaging all move to **v2**.
+- **Rejected**: shipping Tauri/WebKitGTK, `mpv` IPC + HTTP range server, CLI
+  room/playback controls, or `ratatui` TUI in v1.
+- **Why**: eliminates Linux WebKitGTK MSE codec fragmentation and dual-player
+  maintenance overhead while giving Linux, macOS, and Windows users full native
+  disk/ffmpeg power with hardware-accelerated browser MSE decoding.
 
 ### D31. Media & sync refinements (HW transcode, subtitles, JS browser transmux, retuned PI)
 
 - **Chosen**: dynamic `PROPOSAL_COMPAT` (`isTypeSupported`), HW-accelerated
-  transcode-ahead (VA-API/NVENC/VideoToolbox/QSV + x264 fallback), seekable
-  live transcode, WebVTT subtitles + audio track selection in v1, JS browser
-  transmux adapter (`mp4box.js`/`mediabunny`), sliding-window min-delay `SYNC`
-  filter, and retuned PI gains (`Kp = 0.30, Ki = 0.0225`, ±5% clamp, 2.0 s
-  hard-seek, ~11 s 50% settling).
+  transcode-ahead (VA-API/NVENC/VideoToolbox/QSV + x264 fallback), seek-restart
+  live transcode, WebVTT subtitles (`≤ 16` tracks) + audio track selection in
+  v1, JS browser transmux adapter (`mp4box.js`/`mediabunny`), sliding-window
+  min-delay `SYNC` filter, and retuned PI gains (`Kp = 0.30, Ki = 0.0225`, ±5%
+  clamp, 2.0 s hard-seek, ~11.2 s 50% settling).
 - **Rejected**: ≤ 16 verbatim codec strings, software-only x264, custom
   Rust/WASM transmuxer in v1, 42 s PI settling with audible ±10% clamp.
 - **Why**: directly addresses real-world MKV watch-party usability and human
   sync perception.
 
-### D32. Collapse 13 crates → 6 crates and de-risk WebRTC + MSE early
+### D32. 7-crate workspace — extract `pw-wire` from `pw-core`
 
-- **Chosen**: `pw-core`, `pw-wasm`, `pw-node`, `pw-cli`, `pw-relay`, `pw-sim`;
-  prove `str0m` ↔ Browser DataChannel + MSE playback in M0.
-- **Rejected**: 13 crates and waiting until M3/Sprint 6 to play a video frame.
-- **Why**: maintains 100% clean WASM dependency isolation with far less
-  workspace overhead, and proves the riskiest platform boundary first.
+- **Chosen**: 7 crates — `pw-wire`, `pw-core`, `pw-wasm`, `pw-node`, `pw-cli`,
+  `pw-relay`, `pw-sim`. `pw-wire` holds canonical CBOR framing, raw signed
+  envelopes, wire schemas, relay frames, and pre-allocation limits; `pw-relay`
+  depends on `pw-wire` instead of `pw-core`. Prove `str0m` ↔ Browser
+  DataChannel + MSE playback in M0.
+- **Rejected**: 13 crates (too fragmented) and 6 crates where `pw-relay` had to
+  depend on `pw-core` or duplicate relay CBOR types.
+- **Why**: isolates wire framing cleanly for `pw-relay` and fuzzers while
+  preserving 100% pure zero-I/O WASM compilation across `pw-wire`, `pw-core`,
+  and `pw-wasm`.
+
+### D33. Pre-`AUTH` `(conn_id, attempt_id)` keying, explicit SDP/ICE effects, and relay-minted TURN
+
+- **Chosen**: key transport `Event`s and `Command`s by `(conn_id, attempt_id)`
+  until `AUTH` verifies `PeerId`, use deterministic offerer/answerer tie-breaking
+  (`alias_I < alias_R`), emit explicit SDP/ICE effect commands (`CreateOffer`,
+  `CreateAnswer`, `SetRemoteSdp`, `AddIceCandidate`), and mint short-lived
+  `coturn` `use-auth-secret` HMAC credentials inside `pw-relay`
+  (`RelayTurnCredentials`).
+- **Rejected**: keying pre-`AUTH` transport events by unverified `PeerId`,
+  hiding SDP/ICE negotiation inside platform shells, or embedding the `coturn`
+  master secret in client configs/bundles.
+- **Why**: prevents identity confusion and glare races during concurrent
+  reconnects, keeps negotiation testable inside `pw-sim`, and eliminates TURN
+  master-secret leakage from client binaries and web apps.
+
+### D34. Genesis-pinned `room_id` and `RawSignedEnvelope` verbatim gossip
+
+- **Chosen**: `room_id = BLAKE3("pw-genesis-v3" || canonical(RoomGenesisBody))[0..16]`,
+  and every signed CRDT/authority record travels and is gossiped as
+  `RawSignedEnvelope { raw_body_bytes, signature }`.
+- **Rejected**: independent random `room_id` decoupled from genesis, and
+  decode → re-encode cycles on gossiped signed records.
+- **Why**: pinning `room_id` to genesis makes room mode and creator immutable
+  at the identifier level, and preserving `raw_body_bytes` guarantees signatures
+  and `record_hash`es survive multi-hop gossip and minor optional field
+  additions without re-encoding drift.
+
+### D35. Generation-tagged monotonic segments, timeline mapping, and dual transcode throttling
+
+- **Chosen**: tag `MediaCommand::Start`, `SeekSource`, and media events with
+  monotonic `gen_id` (silently dropping stale output); keep `seg_index`
+  strictly monotonic, append-only, and immutable (never overwriting segments or
+  guessing sparse indices); map playback/seeks by `[t_start_ms, t_end_ms]`; pin
+  SPS/PPS across seek-restarts (or emit explicit appended `INIT` segments);
+  throttle live transcode-ahead by BOTH `120 s` AND a byte/RAM budget with
+  clean subprocess kill; validate native `ffmpeg` and browser JS transmux
+  against a shared golden corpus.
+- **Rejected**: sparse guessed `seg_index` values after seek-restart, single
+  time-only pipe throttling, and unverified divergence between native and
+  browser muxers.
+- **Why**: eliminates post-seek race conditions, MSE `DecodeError`s from
+  mismatched parameter sets, sparse-index manifest corruption, and unbounded
+  RAM growth on high-bitrate sources.
+
+### D36. Hardened localhost Web UI bootstrap (`#token=` fragment)
+
+- **Chosen**: open the native local Web UI with a URL fragment
+  (`http://127.0.0.1:<port>/#token=...`), immediately strip the hash and
+  exchange it via `POST /api/session` for a short-lived `HttpOnly`
+  `SameSite=Strict` session cookie/header, validate strict `Host` and `Origin`
+  headers, enforce restrictive CSP with zero permissive CORS, and allow one
+  active playback tab.
+- **Rejected**: query-string `?token=...` URLs and permissive localhost CORS.
+- **Why**: query-string tokens leak via `Referer` headers, logs, and history,
+  while strict `Host`/`Origin`/CSP checks close DNS-rebinding and cross-site
+  WebSocket hijacking against `127.0.0.1`.
+
+### D37. Tagged request lifecycle, `NOT_HAVE`, persisted leaf hashes, and atomic native files
+
+- **Chosen**: tag `REQUEST`/`BLOCK`/`CANCEL`/`NOT_HAVE` with `(req_id,
+  sched_gen)`; enforce receiver-side request queue/credit caps; send explicit
+  `NOT_HAVE` on missing blocks for instant re-scheduling; apply instant local
+  ban **only** on cryptographically invalid Merkle proof or wrong exact byte
+  length for a known immutable `(stream, seg, block)` (dropping stale/cancelled
+  frames without strikes); persist per-segment BLAKE3 leaf hashes alongside
+  stored segments (and cache hot leaf trees in RAM) for single-32-KiB-read
+  proof serving; use atomic per-segment native files (`seg_<id>.bin` +
+  `seg_<id>.leaves` via `write → fsync → rename`) for zero-compaction crash
+  safety and instant 20 GiB LRU reclamation while keeping 64 MiB OPFS pack
+  slabs on browsers.
+- **Rejected**: monolithic append-only native `segments.pack` + write-ahead
+  journal compaction, re-hashing full 4–10 MiB segments to answer upload
+  requests, waiting for `μ + 3σ` timeouts after eviction, and banning peers on
+  stale/unsolicited `BLOCK` frames.
+- **Why**: eliminates pack-file fragmentation/compaction complexity on native,
+  cuts disk-upload read amplification by 100–300×, speeds up seek/eviction
+  recovery, and prevents false-positive bans on harmless in-flight races.
+
+### D38. `play_epoch`, unified `(player_gen, op_token)`, tab/stall safety, and shared MSE delivery
+
+- **Chosen**: add monotonic `play_epoch` to `SYNC` and `START_AT` (incremented
+  on every Host play/pause/seek/rate transition); tag every `PlayerCommand` and
+  `PlayerEvent` with `(player_gen, op_token)`; clamp `dt_s` in the PI loop,
+  suspend PI when Page Visibility marks the tab `AWAY` (one clean resync on
+  return), display an explicit "Click to join / unmute" autoplay gate, and
+  freeze `r(t)` extrapolation on Host `STALL_NOTICE` and Pause & Drain; run one
+  shared MSE state machine in `web/` fed zero-copy `Transferable` `ArrayBuffer`s
+  in Hosted-Browser mode vs tiny `/ws/control` descriptors + authenticated HTTP
+  `fetch()` in Native-Local mode.
+- **Rejected**: heuristic `> 500 ms` discontinuity guessing, untagged async MSE
+  callbacks, sending multi-MB media segments over `/ws/control`, and allowing
+  `r(t)` to run away during Host stalls or disconnects.
+- **Why**: eliminates race conditions across rapid seeks and stream switches,
+  keeps `/ws/control` responsive, and handles real browser autoplay and
+  background-tab throttling cleanly without sync drift or integrator windup.

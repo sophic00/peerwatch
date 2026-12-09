@@ -5,9 +5,11 @@ tier: normative
 # Core API (normative)
 
 `pw-core` is the entire protocol as a **synchronous, deterministic Sans-I/O
-state machine**. Every shell — the native daemon (`pw-node` / `pw-cli`), the
-browser Worker (`pw-wasm`), and the deterministic simulator (`pw-sim`) — drives
-it through one uniform `Event` / `Command` boundary.
+state machine** (building on `pw-wire` for canonical CBOR framing,
+`RawSignedEnvelope`, wire schemas, and relay frames). Every shell — the native
+daemon (`pw-node` / `pw-cli`), the browser Worker (`pw-wasm`), and the
+deterministic simulator (`pw-sim`) — drives it through one uniform `Event` /
+`Command` boundary.
 
 Wire formats live in [protocol.md](protocol.md). This document defines the
 in-process contract.
@@ -53,21 +55,27 @@ pub enum Event {
     Entropy { bytes: Vec<u8> },
 
     // ---- transport (str0m native / RTCPeerConnection browser) ----------
-    PeerConnected      { peer: PeerId, dtls_fingerprint: [u8; 32] },
-    PeerChannelOpen    { peer: PeerId, channel: Channel },
-    PeerDisconnected   { peer: PeerId, reason: DisconnectReason },
-    MessageReceived    { peer: PeerId, channel: Channel, bytes: Bytes },
+    // Keyed by (conn_id, attempt_id) until AUTH verifies PeerId; events from
+    // superseded attempt_ids are silently dropped by pw-core.
+    LocalSdpReady         { conn_id: ConnId, attempt_id: AttemptId, sdp: SdpDescription },
+    LocalIceCandidate     { conn_id: ConnId, attempt_id: AttemptId, candidate: IceCandidate },
+    PeerConnected         { conn_id: ConnId, attempt_id: AttemptId, dtls_fingerprint: [u8; 32] },
+    PeerChannelOpen       { conn_id: ConnId, attempt_id: AttemptId, channel: Channel },
+    PeerDisconnected      { conn_id: ConnId, attempt_id: AttemptId, reason: DisconnectReason },
+    MessageReceived       { conn_id: ConnId, attempt_id: AttemptId, channel: Channel, bytes: Bytes },
     /// Aggregate SCTP buffered bytes across `data` + `bulk` channels.
-    TransportBackpressure { peer: PeerId, aggregate_buffered_bytes: u32 },
+    TransportBackpressure { conn_id: ConnId, attempt_id: AttemptId, aggregate_buffered_bytes: u32 },
 
-    // ---- signaling (stateless relay) -----------------------------------
+    // ---- signaling (nonpersistent in-memory relay) ---------------------
     RelayConnected,
-    RelayDisconnected  { reason: String },
-    RelayRoster        { channel: ChannelId, aliases: Vec<Alias> },
-    RelayEnvelope      { channel: ChannelId, from_alias: Alias, bytes: Bytes },
+    RelayDisconnected     { reason: String },
+    RelayTurnCredentials  { ice_servers: Vec<IceServer>, expires_at_ms: u64 },
+    RelayRoster           { channel: ChannelId, aliases: Vec<Alias> },
+    RelayEnvelope         { channel: ChannelId, from_alias: Alias, bytes: Bytes },
 
     // ---- store (segment-addressed, RAM + durable backend) --------------
-    BlockLoaded        { stream: StreamId, seg: u32, block: u16, data: Bytes },
+    BlockLoaded        { stream: StreamId, seg: u32, block: u16, data: Bytes,
+                         leaf_hashes: Option<Vec<Hash32>> },
     BlockMissing       { stream: StreamId, seg: u32, block: u16 },
     SegmentDurable     { stream: StreamId, seg: u32 },
     StoreError         { stream: StreamId, seg: u32, error: StoreError },
@@ -79,33 +87,49 @@ pub enum Event {
     Player(PlayerEvent),
 
     // ---- media pipeline (native ffmpeg or browser JS transmuxer) -------
+    // Events tagged with stale gen_id != active_gen_id are silently dropped.
     MediaProbed        { stream: StreamId, info: MediaInfo },
-    MediaSegment       { stream: StreamId, seg: u32, t_start_ms: u64, t_end_ms: u64, bytes: Bytes },
-    MediaProgress      { stream: StreamId, encoded_ms: u64 },
-    MediaError         { stream: StreamId, error: MediaError },
-    MediaDone          { stream: StreamId, total_bytes: u64, duration_ms: u64 },
+    MediaSegment       { stream: StreamId, gen_id: u64, kind: SegmentKind,
+                         t_start_ms: u64, t_end_ms: u64, bytes: Bytes },
+    MediaProgress      { stream: StreamId, gen_id: u64, encoded_ms: u64, buffered_bytes: u64 },
+    MediaError         { stream: StreamId, gen_id: u64, error: MediaError },
+    MediaDone          { stream: StreamId, gen_id: u64, total_bytes: u64, duration_ms: u64 },
 
     // ---- UI / local control ---------------------------------------------
     Ui(UiCommand),
 }
 ```
 
-### 2.1 `Channel` and aggregate SCTP backpressure
+### 2.1 Connection identity, tie-break, and aggregate SCTP backpressure
 
 ```rust
+pub struct ConnId(pub u64);
+pub struct AttemptId(pub u64);
+pub enum PeerRole { Offerer, Answerer }
 pub enum Channel { Control, Bulk, Data }
 ```
 
-Because `control`, `bulk`, and `data` share one SCTP congestion window
-([protocol.md](protocol.md) §1.2), the shell reports **aggregate**
-`bufferedAmount` across `data` + `bulk` via `TransportBackpressure`:
-
-- Above **256 KiB** (high watermark): `pw-core` pauses emitting `Data` and
-  `Bulk` sends to that peer.
-- Below **128 KiB** (low watermark): `pw-core` resumes issuing `Data`/`Bulk`
-  sends.
-- `Control` sends (`SYNC`, `PING`, `VOTE`) remain unthrottled so sync latency
-  stays low.
+- **Pre-`AUTH` connection keying**: before `HELLO` + `AUTH` completes, a remote
+  endpoint has not proven its `PeerId`, and reconnects or glare can overlap.
+  All transport `Event`s and `Command`s are therefore keyed by `(conn_id,
+  attempt_id)`. Once `AUTH` verifies the remote key, `pw-core` binds
+  `(conn_id, attempt_id) → PeerId` internally and silently drops late callbacks
+  from superseded `attempt_id`s.
+- **Deterministic offerer/answerer tie-break**: when connecting to a peer alias
+  on `room_channel`, the peer with lexicographically smaller `alias` takes
+  `PeerRole::Offerer` (initiator `I` in `AUTH`) and issues `CreateOffer`; the
+  peer with larger `alias` takes `PeerRole::Answerer` (responder `R`) and waits
+  for `SetRemoteSdp` before `CreateAnswer`.
+- **Aggregate SCTP backpressure**: because `control`, `bulk`, and `data` share
+  one SCTP congestion window ([protocol.md](protocol.md) §1.2), the shell
+  reports **aggregate** `bufferedAmount` across `data` + `bulk` via
+  `TransportBackpressure`:
+  - Above **256 KiB** (high watermark): `pw-core` pauses emitting `Data` and
+    `Bulk` sends on that connection.
+  - Below **128 KiB** (low watermark): `pw-core` resumes issuing `Data`/`Bulk`
+    sends.
+  - `Control` sends (`SYNC`, `PING`, `VOTE`) remain unthrottled so sync latency
+    stays low.
 
 ---
 
@@ -113,10 +137,17 @@ Because `control`, `bulk`, and `data` share one SCTP congestion window
 
 ```rust
 pub enum Command {
-    // ---- transport ------------------------------------------------------
-    ConnectPeer        { peer: PeerId, alias: Alias },
-    Send               { peer: PeerId, channel: Channel, bytes: Bytes, class: SendClass },
-    ClosePeer          { peer: PeerId, code: ByeCode, reason: String },
+    // ---- transport (explicit WebRTC / ICE effects) ----------------------
+    OpenPeerConnection { conn_id: ConnId, attempt_id: AttemptId, role: PeerRole,
+                         ice_servers: Vec<IceServer> },
+    CreateOffer        { conn_id: ConnId, attempt_id: AttemptId },
+    CreateAnswer       { conn_id: ConnId, attempt_id: AttemptId },
+    SetRemoteSdp       { conn_id: ConnId, attempt_id: AttemptId, sdp: SdpDescription },
+    AddIceCandidate    { conn_id: ConnId, attempt_id: AttemptId, candidate: IceCandidate },
+    Send               { conn_id: ConnId, attempt_id: AttemptId, channel: Channel,
+                         bytes: Bytes, class: SendClass },
+    CloseConnection    { conn_id: ConnId, attempt_id: AttemptId,
+                         code: Option<ByeCode>, reason: String },
 
     // ---- signaling ------------------------------------------------------
     RelaySubscribe     { channel: ChannelId, alias: Alias },
@@ -124,8 +155,8 @@ pub enum Command {
     RelaySend          { channel: ChannelId, to: Alias, bytes: Bytes },
 
     // ---- store ----------------------------------------------------------
-    /// Persist an already-verified segment (all blocks verified in RAM).
-    PersistSegment     { stream: StreamId, seg: u32, bytes: Bytes },
+    /// Persist an already-verified segment together with its BLAKE3 leaf hashes.
+    PersistSegment     { stream: StreamId, seg: u32, bytes: Bytes, leaf_hashes: Vec<Hash32> },
     LoadBlock          { stream: StreamId, seg: u32, block: u16 },
     InvalidateSegment  { stream: StreamId, seg: u32 },
     FlushStore,
@@ -152,30 +183,50 @@ pub enum Command {
 - **RAM-first serving, disk-safe resume**: `pw-core` verifies every incoming
   32 KiB block against `segment_root` in RAM and MAY serve verified blocks to
   peers immediately (via `AVAILABILITY.frontier` / `BLOCK`) without waiting for
-  `FlushStore`. The storage backend MUST only update its persisted crash-safe
-  index after `PersistSegment` + `FlushStore` complete (emitting
-  `SegmentDurable`), guaranteeing a crash never leaves a persisted bit set for
-  unflushed data ([storage.md](../design/storage.md) §1.3).
+  disk durability.
+- **Persisted leaf hashes & atomic native files**: `PersistSegment` persists
+  each verified segment together with its per-segment BLAKE3 leaf hashes (and
+  caches hot leaf trees in RAM), enabling Merkle proof construction on disk or
+  OPFS reads with a single 32 KiB read rather than re-hashing a full 4–10 MiB
+  segment. On native (`pw-node`), each segment is written atomically via
+  `write → fsync → rename` (`seg_<id>.bin` + leaf hashes) before emitting
+  `SegmentDurable`; on browser (`pw-wasm`), segments and leaf hashes are
+  flushed to OPFS pack slabs ([storage.md](../design/storage.md) §1–§3).
 
 ---
 
 ## 4. Player contract
 
 `PlayerCommand` / `PlayerEvent` are defined in
-[frontends.md](../design/frontends.md) §1, including the `AppendToken` and
-`writable_bytes()` backpressure contract.
+[frontends.md](../design/frontends.md) §1, tagged uniformly with
+`(player_gen, op_token)` (generalizing append tokens across all async player
+operations) plus `writable_bytes()` backpressure.
 
 | Core sends | Core guarantees | Core expects |
 |---|---|---|
-| `Load { mime, init_segment, subtitles }` | every block of segment `0` verified | `State { buffering: true }` |
-| `AppendSegment { seg, bytes, token }` | every block of segment `seg` verified | one `AppendDone` or `AppendRejected` per token |
-| `Seek { t_ms }` | resolved to segment start keyframe | `SeekComplete { t_ms }` |
-| `SetRate { rate }` | clamped to `[0.95, 1.05]` | fire-and-forget |
-| `Evict { up_to_ms }` | none | updated `BufferedAhead` |
+| `Load { player_gen, op_token, mime, init_segment, subtitles }` | every block of segment `0` verified | `State { player_gen, buffering: true }` |
+| `AppendSegment { player_gen, op_token, seg, payload }` | every block of segment `seg` verified | one `AppendDone` or `AppendRejected` for `(player_gen, op_token)` |
+| `Seek { player_gen, op_token, t_ms }` | resolved to segment start keyframe | `SeekComplete { player_gen, op_token, t_ms }` |
+| `SetRate { player_gen, rate }` | clamped to `[0.95, 1.05]` | fire-and-forget |
+| `Evict { player_gen, op_token, up_to_ms }` | none | `EvictDone { player_gen, op_token }` + updated `BufferedAhead` |
 
-- Player adapters MUST report `Position` at **≥ 10 Hz** (recommended 20 Hz via
-  `timeupdate` + 50 ms timer in MSE, or `observe_property("time-pos")` in mpv)
-  so the PI sync controller runs smoothly.
+- **Stale callback rejection**: `pw-core` increments `player_gen` on every
+  stream load or player reset and allocates a monotonic `op_token` per async
+  command. Any `PlayerEvent` with `player_gen != active_player_gen` or a stale
+  `op_token` is silently ignored.
+- **Shared MSE delivery path**: both Hosted-Browser (`web/` + `pw-wasm`) and
+  Native-Local (`peerwatch` + `web/`) run the exact same MSE append/evict/seek
+  state machine in `web/`. Hosted-Browser transfers verified segment
+  `ArrayBuffer`s zero-copy from the Worker (`Transferable`); Native-Local sends
+  tiny `{ stream, seg, url, player_gen, op_token }` append descriptors over
+  `/ws/control` and `fetch()`es segment bytes over authenticated
+  `http://127.0.0.1:<port>/media/...` (never stuffing multi-MB segments into
+  `/ws/control`).
+- **Position feedback, autoplay & visibility**: MSE adapters MUST report
+  `Position` at **≥ 10 Hz** (recommended 20 Hz via `timeupdate` + 50 ms timer),
+  surface `L_PLAYER_AUTOPLAY_BLOCKED` ("Click to join / unmute") when unmuted
+  `play()` is blocked, and emit `VisibilityChanged { hidden }` on Page
+  Visibility transitions.
 
 ---
 
@@ -215,10 +266,11 @@ pub enum UiEvent {
     HostChanged    { host: Option<PeerId>, term: u64, reason: HostChangeReason },
     QueueChanged   { queue: Vec<QueueEntryView> },
 
-    ProposalOpened { proposal: ProposalView },
-    ProposalCompat { proposal_id: Hash32, peer: PeerId, playable: bool },
-    ProposalClosed { proposal_id: Hash32, outcome: VoteOutcome },
-    VoteProgress   { proposal_id: Hash32, approvals: u32, rejections: u32, needed: u32 },
+    ProposalOpened  { proposal: ProposalView },
+    ProposalCompat  { proposal_id: Hash32, peer: PeerId, playable: bool },
+    ProposalClosed  { proposal_id: Hash32, outcome: VoteOutcome },
+    VoteProgress    { proposal_id: Hash32, approvals: u32, rejections: u32, needed: u32 },
+    GovernanceFault { kind: GovernanceFaultKind, evidence: Vec<RawSignedEnvelope> },
 
     PlaybackState  { state: PlayState, t_media_ms: u64, rate: f32, host: Option<PeerId> },
     FreeRoam       { delta_ms: i64 },
@@ -246,11 +298,12 @@ pub enum UiEvent {
 ```rust
 pub enum MediaCommand {
     Probe      { stream: StreamId, source: MediaSourceRef },
-    Start      { stream: StreamId, source: MediaSourceRef, pipeline: Pipeline,
+    Start      { stream: StreamId, gen_id: u64, source: MediaSourceRef, pipeline: Pipeline,
                  audio_stream: Option<u32>, sub_streams: Vec<u32>, start_ms: u64 },
-    SeekSource { stream: StreamId, target_ms: u64 }, // seekable live transcode
-    Throttle   { stream: StreamId, max_encode_ahead_ms: u64 },
-    Stop       { stream: StreamId },
+    SeekSource { stream: StreamId, gen_id: u64, target_ms: u64 }, // seek-restart with new gen_id
+    Throttle   { stream: StreamId, gen_id: u64,
+                 max_encode_ahead_ms: u64, max_encode_ahead_bytes: u64 },
+    Stop       { stream: StreamId, gen_id: u64 },
 }
 
 pub enum Pipeline {
@@ -262,6 +315,18 @@ pub enum Pipeline {
 pub enum VideoEncoder { AutoHw, Vaapi, Nvenc, VideoToolbox, Qsv, LibX264 }
 ```
 
+- **Generation tagging**: `pw-core` increments `gen_id` monotonically on every
+  `Start` and `SeekSource`. Any `MediaSegment`, `MediaProgress`, `MediaError`,
+  or `MediaDone` arriving with `gen_id != active_gen_id` is silently dropped.
+- **Monotonic segment assignment**: `pw-core` assigns strictly monotonic,
+  append-only, immutable `seg_index` values as accepted `MediaSegment`s arrive
+  (never overwriting accepted segments or guessing sparse future indices), and
+  indexes playback/seeks by `[t_start_ms, t_end_ms]`.
+- **Dual throttle & subprocess containment**: native shells enforce BOTH
+  `max_encode_ahead_ms` (default 120 s) AND `max_encode_ahead_bytes` (default
+  128 MiB), drain `stderr` into a 64 KiB ring buffer, and cleanly kill and reap
+  the `ffmpeg` subprocess on `Stop`, `SeekSource`, or runtime drop.
+
 ---
 
 ## 7. Timers and background tabs
@@ -269,9 +334,10 @@ pub enum VideoEncoder { AutoHw, Vaapi, Nvenc, VideoToolbox, Qsv, LibX264 }
 - Shells MUST deliver monotonic `Event::Tick { now_ms }` at least every 100 ms
   while foregrounded (`std::time::Instant` on native, `performance.now()` in
   Worker, virtual clock in `pw-sim`).
-- Hidden browser tabs throttle `setTimeout` to ≥ 1 s. `pw-core` tolerates tick
-  gaps up to 60 s cleanly, marking the peer `AWAY` without corrupting state or
-  striking peers.
+- Hidden browser tabs throttle `setTimeout` to ≥ 1 s. `pw-core` clamps `dt_s`
+  in the PI loop, marks the peer `AWAY` and suspends PI updates when Page
+  Visibility hides the tab, tolerates tick gaps up to 60 s cleanly without
+  striking peers, and executes one clean resync / hard-seek upon tab return.
 - For deterministic debugging and simulator replay, `pw-core` exposes a
   canonical-CBOR `debug_snapshot()` covering identity, CRDT room state, active
   stream manifest, swarm availability, sync controller, and scheduler queues.

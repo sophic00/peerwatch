@@ -33,18 +33,18 @@ messages:
   - { id: 0x04, name: PONG,   signed: false, channel: control, since: 3,
       payload: "{ t0 }", when: "echoes PING; feeds the windowed-min RTT estimator" }
   - { id: 0x05, name: BYE,    signed: true,  channel: control, since: 3,
-      payload: "{ code, reason }", when: "clean exit (prunes active roster) or rejection; codes in errors.md" }
+      payload: "{ code, reason }", when: "clean exit (gossiped as signed record to prune eligible voter set) or rejection; codes in errors.md" }
 
   # ── 7.2 Room state (CRDT fact set) and presence ────────────────────────
   - { id: 0x10, name: STATE_DIGEST,    signed: false, channel: control, since: 3,
-      payload: "{ member_hashes, kick_hashes, lease_term, lease_hash, proposal_ids, queue_head, signal_key_seqs }",
+      payload: "{ member_hashes, bye_hashes, kick_hashes, lease_term, lease_hash, proposal_ids, queue_head, signal_key_seqs }",
       when: "after AUTH and periodically on change; reconciles CRDT room state" }
   - { id: 0x11, name: STATE_SYNC,      signed: false, channel: bulk, since: 3,
-      payload: "{ genesis?, member_adds, kick_certs, host_lease?, proposals, queue_events, signal_keys }",
-      when: "sends self-verifying signed records missing from a peer's STATE_DIGEST" }
+      payload: "{ genesis?, member_adds, bye_records, kick_certs, host_lease?, proposals, queue_events, signal_keys }",
+      when: "sends raw signed envelopes missing from a peer's STATE_DIGEST" }
   - { id: 0x12, name: HOST_LEASE,      signed: host,  channel: control, since: 3,
       payload: "HostLease (§5.1)",
-      when: "broadcast on vote pass, takeover, or collaborative queue advance" }
+      when: "broadcast on vote pass or collaborative queue advance" }
   - { id: 0x13, name: PEER_SIGNAL_KEY, signed: true,  channel: control, since: 3,
       payload: "{ room_id, signal_pub, seq }",
       when: "self-signed signaling key announcement; gossiped in room state" }
@@ -62,7 +62,7 @@ messages:
       payload: "{ stream_id, version, chunk_indices, responder }",
       when: "request missing chunks; `responder` prevents N-way amplification" }
   - { id: 0x1B, name: MANIFEST_APPEND, signed: host,  channel: bulk, since: 3,
-      payload: "§6.5", when: "live-transcode segment growth (contiguous or post-seek)" }
+      payload: "§6.5", when: "monotonic append-only live-transcode segment growth (normal or post-seek)" }
   - { id: 0x1C, name: MANIFEST_FINAL,  signed: host,  channel: bulk, since: 3,
       payload: "§6.5", when: "stream complete; assigns final content_id" }
 
@@ -71,35 +71,28 @@ messages:
       payload: "{ stream_id, version, segments: Bitmap, frontier: [{ seg, block_mask }] }",
       when: "every 1 s to every peer; compact raw/RLE segment bitmap + active frontier block masks" }
   - { id: 0x21, name: REQUEST,      signed: false, channel: data, since: 3,
-      payload: "{ stream_id, want: [{ seg, block_indices }] }",
-      when: "batched block request; total requested blocks <= Q" }
+      payload: "{ stream_id, req_id, sched_gen, want: [{ seg, block_indices }] }",
+      when: "batched block request tagged with (req_id, sched_gen); total blocks <= Q within receiver credit cap" }
   - { id: 0x22, name: BLOCK,        signed: false, channel: data, since: 3,
-      payload: "{ stream_id, seg, block, bytes, proof }",
+      payload: "{ stream_id, req_id, sched_gen, seg, block, bytes, proof }",
       when: "one <=32 KiB block plus its Merkle path to segment_root" }
   - { id: 0x23, name: CANCEL,       signed: false, channel: data, since: 3,
-      payload: "{ stream_id, want: [{ seg, block_indices }] }",
-      when: "kills queued requests only; in-flight blocks are stored anyway" }
+      payload: "{ stream_id, req_id, sched_gen, want: [{ seg, block_indices }] }",
+      when: "kills queued requests matching (req_id, sched_gen) only; in-flight blocks are verified or dropped safely" }
+  - { id: 0x24, name: NOT_HAVE,     signed: false, channel: data, since: 3,
+      payload: "{ stream_id, req_id, sched_gen, missing: [{ seg, block_indices }] }",
+      when: "explicit negative reply when peer lacks requested block(s); requester re-schedules immediately" }
 
   # ── 7.5 Sync, collaborative control, and host lifecycle ────────────────
   - { id: 0x28, name: SYNC,               signed: host,  channel: control, since: 3,
-      payload: "{ stream_id, term, seq, t_media_ms, state, rate }",
-      when: "every 1 s and immediately on any transport event" }
+      payload: "{ stream_id, term, seq, play_epoch, t_media_ms, state, rate }",
+      when: "every 1 s and immediately on any transport event (increments play_epoch on transition)" }
   - { id: 0x29, name: START_AT,           signed: host,  channel: control, since: 3,
-      payload: "{ stream_id, term, seq, t_media_ms }",
-      when: "after the buffering gate" }
+      payload: "{ stream_id, term, seq, play_epoch, t_media_ms }",
+      when: "after the buffering gate (establishes initial play_epoch)" }
   - { id: 0x2A, name: STALL_NOTICE,       signed: true,  channel: control, since: 3,
       payload: "{ stream_id, term, seq, t_media_ms, reason }",
       when: "local starvation; informs the room and the scheduler" }
-  - { id: 0x2B, name: TAKEOVER_CLAIM,     signed: true,  channel: control, since: 3,
-      payload: "TakeoverClaim (§5.3)", when: "a candidate claims the next term after host loss" }
-  - { id: 0x2C, name: TAKEOVER_ACK,       signed: true,  channel: control, since: 3,
-      payload: "TakeoverAck (§5.3)", when: "peer acknowledges a claim after verifying possession" }
-  - { id: 0x2D, name: CHALLENGE,          signed: false, channel: control, since: 3,
-      payload: "{ stream_id, nonce, blocks: [{ seg, block }] }",
-      when: "optional proof-of-possession check during takeover; must be in-region" }
-  - { id: 0x2E, name: CHALLENGE_RESPONSE, signed: false, channel: data, since: 3,
-      payload: "{ stream_id, nonce, index, block }",
-      when: "one block + Merkle proof per message; sent only to the challenge issuer" }
   - { id: 0x2F, name: READY,              signed: false, channel: control, since: 3,
       payload: "{ stream_id, term, buffered_ms }",
       when: "buffering-gate report" }
@@ -111,9 +104,9 @@ messages:
   - { id: 0x30, name: PROPOSAL,        signed: true,  channel: control, since: 3,
       payload: "Proposal (§5.2)", when: "broadcast PLAY_VIDEO or KICK proposal" }
   - { id: 0x31, name: VOTE,            signed: true,  channel: control, since: 3,
-      payload: "Vote (§5.2)", when: "broadcast; non-changeable, equivocation is fatal" }
+      payload: "Vote (§5.2)", when: "broadcast; non-changeable, equivocation halts/strikes" }
   - { id: 0x32, name: VOTE_CERT,       signed: true,  channel: control, since: 3,
-      payload: "VoteCertificate (§5.2)", when: "publishes frozen active-roster majority tally" }
+      payload: "VoteCertificate (§5.2)", when: "publishes strict-majority tally over admitted-minus-BYE voters" }
   - { id: 0x33, name: KICK_NOTICE,     signed: true,  channel: control, since: 3,
       payload: "{ ban: BanEntry }", when: "carries a verified KickCertificate" }
   - { id: 0x34, name: PROPOSAL_COMPAT, signed: false, channel: control, since: 3,
@@ -130,6 +123,7 @@ messages:
       when: "broadcast; dedup by msg_id; order by (lamport, ts_ms, peer_id)" }
 
 reserved:
+  - { range: "0x2B-0x2E", use: "unassigned / reserved (never renumbered)" }
   - { range: "0x40-0x4F", use: "voice control and media tracks (v2 / post-v1)" }
   - { range: "0xF0-0xFF", use: "experimental; ignored by default" }
 

@@ -39,17 +39,14 @@ backoff_max_ms = 30000
 
 [ice]
 stun = ["stun:stun.l.google.com:19302"]
-turn = []                           # e.g. ["turn:turn.example.org:3478", "turns:turn.example.org:5349"]
-turn_user = ""
-turn_pass = ""
-turn_secret = ""                    # coturn use-auth-secret HMAC secret
-turn_ttl_s = 3600
+# Ephemeral TURN credentials are minted by pw-relay via RelayTurnCredentials.
+# Never embed a coturn master static-auth-secret in client config.
 ice_timeout_ms = 10000
 consent_timeout_ms = 10000
 
 [storage]
-cache_dir = ""                      # default: $XDG_CACHE_HOME/peerwatch
-cache_cap_gib = 20
+cache_dir = ""                      # default: $XDG_CACHE_HOME/peerwatch (atomic per-segment files + .leaves)
+cache_cap_gib = 20                  # instant LRU reclamation via unlink
 pin = []                            # stream_ids to keep pinned
 scrub_interval_s = 3600
 
@@ -64,6 +61,7 @@ urgent_window_ms = 10000
 buffer_target_ms = 60000
 q_min = 4
 q_max = 64
+max_rx_credits_per_peer = 64        # receiver-side REQUEST queue/credit cap
 sctp_low_watermark_bytes = 131072   # 128 KiB aggregate data + bulk
 sctp_high_watermark_bytes = 262144  # 256 KiB aggregate data + bulk
 hedge_sigma = 3.0
@@ -76,6 +74,7 @@ ki = 0.0225
 rate_clamp = 0.05                   # ±5%
 hard_seek_threshold_ms = 2000
 antiwindup_band_ms = 1500
+pi_max_dt_ms = 500                  # clamp dt_s in PI loop
 ewma_alpha = 0.25
 min_rtt_window_ms = 30000
 stall_low_ms = 2000
@@ -90,21 +89,20 @@ crf = 23
 maxrate = "12M"
 bufsize = "24M"
 audio_bitrate = "160k"
-encode_ahead_ms = 120000
+encode_ahead_ms = 120000            # dual throttle: time cap (120 s)
+max_encode_ahead_bytes = 134217728  # dual throttle: byte/RAM cap (128 MiB)
 transcode_head_start_ms = 12000
 probe_timeout_ms = 30000
 
 [player]
-mode = "web"                        # web (local browser MSE) | mpv | headless
-local_ui_port = 0                   # 0 = random on 127.0.0.1
-open_browser = true
-mpv_path = ""
-mpv_sandbox = "auto"                # auto | bubblewrap | firejail | none
+mode = "web"                        # web (secure local browser MSE) | headless
+local_ui_host = "127.0.0.1"         # loopback only (never 0.0.0.0)
+local_ui_port = 0                   # 0 = ephemeral port on 127.0.0.1
+open_browser = true                 # opens http://127.0.0.1:<port>/#token=...
 
 [room]
 default_mode = "democratic"         # democratic | collaborative
-max_peers = 16
-takeover_timeout_ms = 20000
+max_peers = 8                       # validated 8-peer gate; up to 16 after soak evidence
 buffering_gate_max_ms = 20000
 
 [log]

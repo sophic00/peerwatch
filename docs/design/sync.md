@@ -5,7 +5,7 @@ tier: design
 # Synchronization — Lockstep Playback & PI Control
 
 Everyone in the room watches the same frame at the same moment. Normative
-`SYNC` / `START_AT` / `CONTROL_REQ` / `TAKEOVER_*` formats live in
+`SYNC` / `START_AT` / `CONTROL_REQ` formats and host-loss rules live in
 [protocol.md](../spec/protocol.md) §5 and §7.5.
 
 ---
@@ -15,9 +15,10 @@ Everyone in the room watches the same frame at the same moment. Normative
 At any instant, exactly one peer — the **Host** holding the current
 `HostLease(stream_id, term)` — is the authoritative clock:
 
-- The Host broadcasts `SYNC { stream_id, term, seq, t_media_ms, state: PLAY |
-  PAUSE, rate }` every **1 s** and **immediately** on any play/pause/seek/rate
-  event.
+- The Host broadcasts `SYNC { stream_id, term, seq, play_epoch, t_media_ms,
+  state: PLAY | PAUSE, rate }` every **1 s** and **immediately** on any
+  play/pause/seek/rate event, incrementing monotonic `play_epoch` on every
+  transition.
 - In **`DEMOCRATIC`** mode, only the Host's transport controls change the room
   clock.
 - In **`COLLABORATIVE`** mode, any member may send `CONTROL_REQ { stream_id,
@@ -50,9 +51,15 @@ position purely against their own monotonic clock:
    r(t) = ô + R · t_local          (when state == PLAY)
    r(t) = t_media                  (when state == PAUSE)
    ```
-4. On any discontinuity — `START_AT`, state transition (`PLAY` ↔ `PAUSE`),
-   host rate change `ΔR`, or media jump `|offset_sample − ô| > 500 ms` (a host
-   seek) — the sliding window resets immediately to the fresh sample.
+4. **Exact discontinuity detection via `play_epoch`**: whenever `START_AT`
+   arrives or `sync.play_epoch != last_play_epoch` (any Host play/pause/seek/rate
+   transition), the sliding window resets immediately to the fresh sample — no
+   heuristic jump guessing required.
+5. **Freeze `r(t)` on Host stall or Pause & Drain**: if the current Host emits
+   `STALL_NOTICE`, or if the Host disconnects and the room enters Pause & Drain
+   (§6), followers freeze `r(t)` at the last known `t_media` (stop extrapolating
+   `+ R · t_local`) so the reference clock does not run away ahead of actual
+   playable media.
 
 This needs zero wall-clock synchronization between machines; residual error is
 RTT path asymmetry (typically 5–25 ms).
@@ -74,9 +81,9 @@ rate(t) = clamp( R · (1 − Kp·ê(t) − Ki·∫ê dt), 0.95·R, 1.05·R )
 - **Selected gains**: **`Kp = 0.30`**, **`Ki = 0.0225`** → `τ ≈ 6.67 s`.
 - **50% step reduction time**: `2 · 1.678 / 0.30 ≈ 11.2 s` — fast enough that
   small hiccups vanish cleanly within seconds.
-- **Imperceptible rate clamp**: **±5%** (`[0.95, 1.05]` relative to `R`). Both
-  HTML5 `video.playbackRate` (`preservesPitch = true`) and `mpv` `speed`
-  (`audio-pitch-correction=yes`) sound completely natural within ±5%.
+- **Imperceptible rate clamp**: **±5%** (`[0.95, 1.05]` relative to `R`).
+  HTML5 `video.playbackRate` (`preservesPitch = true`) sounds completely
+  natural within ±5%.
 - **Steady-state skew cancellation**: an audio crystal running 0.1% fast
   (`ρ = 0.001`) manufactures 3.6 s/hour of drift. The integral term accumulates
   to cancel `ρ` exactly, driving steady-state error to ~0 (bounded only by RTT
@@ -91,8 +98,18 @@ rate(t) = clamp( R · (1 − Kp·ê(t) − Ki·∫ê dt), 0.95·R, 1.05·R )
   is not clamped.
 - **Host paused**: followers pause and snap once if `|x_local − t_media| > 0.3 s`;
   PI disengages until `PLAY`.
-- **Position feedback rate**: both MSE (`timeupdate` + 50 ms timer) and `mpv`
-  (`observe_property("time-pos")`) report position at ≥ 10–20 Hz.
+- **PI `dt_s` clamping & background tabs**: clamp `dt_s` in every PI step
+  (e.g., `dt_s ≤ 0.5 s`) so timer pauses or GC spikes cannot wind up the
+  integrator. When browser Page Visibility hides the tab, mark `PRESENCE =
+  AWAY` and suspend PI rate updates; upon tab return, perform one clean
+  resync/hard-seek to `r(t)` and reset the integrator.
+- **Autoplay gate**: if the browser blocks unmuted `video.play()`
+  (`L_PLAYER_AUTOPLAY_BLOCKED`), `web/` displays an explicit **"Click to join /
+  unmute"** gate and snaps to `r(t)` once the user interacts.
+- **Position feedback & stale callback filtering**: MSE (`timeupdate` + 50 ms
+  timer) reports position at ≥ 10–20 Hz. Every `PlayerCommand` and `PlayerEvent`
+  carries `(player_gen, op_token)` so late browser callbacks from superseded
+  seeks or streams are ignored cleanly.
 
 ---
 
@@ -123,30 +140,35 @@ swarm members.
 
 ---
 
-## 6. Host loss and 2-step takeover
+## 6. Host loss: Pause & Drain
+
+PeerWatch v1 intentionally does **not** implement automatic host takeover.
 
 ```mermaid
 stateDiagram-v2
     [*] --> Playing
-    Playing --> Degraded: Host lost (ICE/consent timeout)
-    Degraded --> Playing: 2-step TakeoverCertificate -> HOST_LEASE(term+1)
-    Degraded --> Stalled: timeout / no majority or no frontier holder
-    Stalled --> Playing: original Host returns (new term) or new stream
+    Playing --> Draining: Host lost (ICE/consent timeout or signed BYE)
+    Draining --> Idle: buffered frontier drained -> pause cleanly (HostLost)
+    Idle --> Playing: Democratic fresh PROPOSAL vote -> HOST_LEASE(term+1)
+    Idle --> Playing: Collaborative next QueueClaim -> HOST_LEASE(term+1)
 ```
 
-1. **Degraded**: playback continues on segments the swarm already holds.
-2. **2-step takeover**:
-   - A candidate holding verified segments at/ahead of `t_media_ms` broadcasts
-     `TAKEOVER_CLAIM { stream_id, from_term, to_term: from_term + 1,
-     candidate_pubkey, t_media_ms, roster_snapshot }` (where `roster_snapshot`
-     is the active connected roster excluding the lost Host).
-   - Each peer in `roster_snapshot` verifies possession (either from verified
-     frontier blocks already received from the candidate, or via an optional
-     `CHALLENGE` of ≤ 4 blocks answered by `CHALLENGE_RESPONSE` within 5 s),
-     then broadcasts `TAKEOVER_ACK { claim_hash }`.
-   - Upon gathering a strict majority of `TAKEOVER_ACK`s, the candidate
-     publishes `HOST_LEASE(to_term)` carrying `TakeoverCertificate` and resumes
-     the room clock from `t_media_ms`.
-3. **Partitions**: only a component holding a strict majority of the active
-   roster can mint a valid `TakeoverCertificate`. Minority components stall
-   safely and converge on the higher valid `term` upon partition heal.
+1. **Detect loss & freeze `r(t)`**: when the Host's connection fails
+   (`IceFailed` / `ConsentExpired`) or sends a signed `BYE`, peers clear the
+   active host clock (`HostChanged { host: None, reason: HostLost }`), freeze
+   `r(t)` extrapolation so the target clock does not run away, and transition
+   the stream to **Draining**.
+2. **Drain verified frontier**: followers continue playing verified segments
+   already buffered in the swarm up to the furthest contiguous verified
+   frontier, then pause cleanly at the frontier (`StreamEnded { reason:
+   HostLost }`). No peer takes over the orphaned stream's clock or manifest.
+3. **Resume cleanly**:
+   - In **`DEMOCRATIC`** mode, any member initiates a fresh
+     `PROPOSAL(PLAY_VIDEO)` vote (evaluated over admitted-minus-`BYE` voters);
+     on strict-majority `VoteCertificate`, the winner mints
+     `HOST_LEASE(term + 1)` and starts the new session.
+   - In **`COLLABORATIVE`** mode, the owner of the next unplayed `QueueEntry`
+     advances the shared queue and claims `HOST_LEASE(term + 1)` via
+     `QueueClaim` (or any member queues a replacement video).
+   - If the original Host reconnects, they re-enter normally and may propose or
+     queue a fresh stream.
