@@ -1272,6 +1272,7 @@ dependencies = [
  "ed25519-dalek",
  "hkdf",
  "hmac",
+ "pw-wire",
  "serde",
  "sha2",
  "thiserror",
@@ -1297,7 +1298,7 @@ version = "0.1.0"
 dependencies = [
  "axum",
  "clap",
- "pw-core",
+ "pw-wire",
  "tokio",
  "tracing",
  "tracing-subscriber",
@@ -1317,6 +1318,16 @@ version = "0.1.0"
 dependencies = [
  "pw-core",
  "wasm-bindgen",
+]
+
+[[package]]
+name = "pw-wire"
+version = "0.1.0"
+dependencies = [
+ "blake3",
+ "bytes",
+ "serde",
+ "thiserror",
 ]
 
 [[package]]

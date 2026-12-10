@@ -1,5 +1,6 @@
 [workspace]
 members = [
+    "crates/pw-wire",
     "crates/pw-core",
     "crates/pw-wasm",
     "crates/pw-node",
@@ -16,6 +17,7 @@ authors = ["Vaibhav Sijaria"]
 license = "MIT"
 
 [workspace.dependencies]
+pw-wire = { path = "crates/pw-wire" }
 pw-core = { path = "crates/pw-core" }
 pw-node = { path = "crates/pw-node" }
 
