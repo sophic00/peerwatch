@@ -1,50 +1,8 @@
 //! Normative v3 error codes (`docs/spec/errors.md`).
 
+pub use pw_wire::errors::{ByeCode, RelayErrorCode, WireError};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
-
-/// Protocol disconnect codes carried in `BYE` (`PW_*`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[repr(u16)]
-pub enum ByeCode {
-    Normal = 0,
-    VersionMismatch = 1,
-    UnsupportedMessage = 2,
-    AuthFailed = 3,
-    Banned = 4,
-    NotInvited = 5,
-    RoomFull = 6,
-    ProtocolViolation = 7,
-    AuthorityViolation = 8,
-    RateLimited = 9,
-    EnvelopeTooLarge = 10,
-    CborInvalid = 11,
-    Timeout = 12,
-    HostLost = 13,
-    StreamReplaced = 14,
-    ModeMismatch = 15,
-    Internal = 16,
-}
-
-/// Stateless signaling relay error codes (`RL_*`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[repr(u16)]
-pub enum RelayErrorCode {
-    Ok = 0,
-    BadFrame = 1,
-    UnknownMessage = 2,
-    FrameTooLarge = 3,
-    ChannelFull = 4,
-    ChannelQuota = 5,
-    AliasTaken = 6,
-    NotSubscribed = 7,
-    NoSuchAlias = 8,
-    BytesExceeded = 9,
-    RateLimited = 10,
-    IdleTimeout = 11,
-    ShuttingDown = 12,
-    Unauthorized = 13,
-}
 
 /// Local-only error codes (`L_*`, codes 100..599, never sent on wire).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -56,8 +14,6 @@ pub enum LocalErrorCode {
     PlayerQuota = 103,
     PlayerDecode = 104,
     PlayerSeekFailed = 105,
-    PlayerMpvExited = 106,
-    PlayerMpvIpc = 107,
     PlayerAutoplayBlocked = 108,
     PlayerAppendTimeout = 109,
 
@@ -100,12 +56,11 @@ pub enum DisconnectReason {
     LocalShutdown,
 }
 
+/// Core protocol and validation errors.
 #[derive(Debug, Error)]
 pub enum CoreError {
-    #[error("invalid block index {block} for segment with {block_count} blocks")]
-    BlockOutOfRange { block: u32, block_count: u32 },
-    #[error("merkle proof verification failed")]
-    InvalidMerkleProof,
+    #[error(transparent)]
+    Wire(#[from] WireError),
     #[error("bitmap decoding failed: {0}")]
     InvalidBitmap(&'static str),
     #[error("collaborative-only action rejected in democratic room")]

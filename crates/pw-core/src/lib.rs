@@ -1,4 +1,5 @@
-//! Pure Sans-I/O protocol core for PeerWatch v3.
+#![forbid(unsafe_code)]
+//! Pure Sans-I/O protocol core for `PeerWatch` v3.
 //!
 //! `pw-core` performs zero I/O, reads no system clocks, and uses no ambient
 //! randomness. Native daemons (`pw-node`), browser Web Workers (`pw-wasm`),
@@ -8,10 +9,12 @@
 pub mod api;
 pub mod bitmap;
 pub mod errors;
-pub mod merkle;
 pub mod room;
 pub mod sync;
-pub mod types;
+pub mod typestate;
+
+pub use pw_wire::merkle;
+pub use pw_wire::types;
 
 use std::collections::BTreeMap;
 
@@ -19,6 +22,7 @@ use api::{Command, CoreConfig, Event};
 use room::RoomState;
 use sync::SyncController;
 use types::{PeerId, RoomMode};
+use typestate::MonotonicMs;
 
 /// Deterministic Sans-I/O protocol engine contract (`docs/spec/core-api.md`).
 pub trait Core {
@@ -26,11 +30,11 @@ pub trait Core {
     fn next_timeout(&self) -> Option<u64>;
 }
 
-/// Top-level PeerWatch v3 state machine (M0 scaffold).
+/// Top-level `PeerWatch` v3 state machine.
 #[derive(Debug)]
 pub struct PeerCore {
     config: CoreConfig,
-    now_ms: u64,
+    now: MonotonicMs,
     room: Option<RoomState>,
     sync: SyncController,
     timers: BTreeMap<u32, u64>,
@@ -38,11 +42,13 @@ pub struct PeerCore {
 }
 
 impl PeerCore {
+    /// Construct a fresh [`PeerCore`] starting at monotonic time `0`.
+    #[must_use]
     pub fn new(config: CoreConfig) -> Self {
         let sync = SyncController::new(config.sync);
         Self {
             config,
-            now_ms: 0,
+            now: MonotonicMs::new(0),
             room: None,
             sync,
             timers: BTreeMap::new(),
@@ -50,26 +56,43 @@ impl PeerCore {
         }
     }
 
-    pub fn now_ms(&self) -> u64 {
-        self.now_ms
+    /// Current local monotonic timestamp.
+    #[must_use]
+    pub const fn now(&self) -> MonotonicMs {
+        self.now
     }
 
-    pub fn config(&self) -> &CoreConfig {
+    /// Current local monotonic timestamp in milliseconds.
+    #[must_use]
+    pub const fn now_ms(&self) -> u64 {
+        self.now.as_u64()
+    }
+
+    /// Active core configuration.
+    #[must_use]
+    pub const fn config(&self) -> &CoreConfig {
         &self.config
     }
 
-    pub fn room(&self) -> Option<&RoomState> {
+    /// Active CRDT room state, if initialized.
+    #[must_use]
+    pub const fn room(&self) -> Option<&RoomState> {
         self.room.as_ref()
     }
 
-    pub fn sync_controller(&self) -> &SyncController {
+    /// Active playback sync controller.
+    #[must_use]
+    pub const fn sync_controller(&self) -> &SyncController {
         &self.sync
     }
 
+    /// Number of currently tracked connected peers.
+    #[must_use]
     pub fn connected_peer_count(&self) -> usize {
         self.connected_peers.len()
     }
 
+    /// Initialize an empty room state in `mode`.
     pub fn init_room_mode(&mut self, mode: RoomMode) {
         self.room = Some(RoomState::new_empty(mode));
     }
@@ -84,19 +107,21 @@ impl Core for PeerCore {
                 now_ms,
             } => {
                 self.config = config;
-                self.now_ms = now_ms;
+                self.now = MonotonicMs::new(now_ms);
                 self.sync = SyncController::new(self.config.sync);
                 Vec::new()
             }
             Event::Tick { now_ms } => {
-                if now_ms >= self.now_ms {
-                    self.now_ms = now_ms;
+                let candidate = MonotonicMs::new(now_ms);
+                if candidate >= self.now {
+                    self.now = candidate;
                 }
                 Vec::new()
             }
             Event::Timer { id, now_ms } => {
-                if now_ms >= self.now_ms {
-                    self.now_ms = now_ms;
+                let candidate = MonotonicMs::new(now_ms);
+                if candidate >= self.now {
+                    self.now = candidate;
                 }
                 self.timers.remove(&id.0);
                 Vec::new()

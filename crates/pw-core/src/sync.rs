@@ -71,6 +71,8 @@ pub struct SyncController {
 }
 
 impl SyncController {
+    /// Create a new [`SyncController`] from `cfg`.
+    #[must_use]
     pub fn new(cfg: SyncConfig) -> Self {
         Self {
             cfg,
@@ -85,7 +87,9 @@ impl SyncController {
         }
     }
 
-    pub fn mode(&self) -> SyncMode {
+    /// Current sync mode (`Following` or `FreeRoam`).
+    #[must_use]
+    pub const fn mode(&self) -> SyncMode {
         self.mode
     }
 
@@ -121,17 +125,17 @@ impl SyncController {
         self.host_rate = rate;
 
         if state == PlayState::Paused {
-            self.host_pause_media_s = (t_media_ms as f64) / 1000.0;
+            self.host_pause_media_s = ms_to_secs(t_media_ms);
             self.offset_samples.clear();
             self.filtered_offset_s = None;
             self.reset_pi();
             return;
         }
 
-        let now_s = (now_ms as f64) / 1000.0;
-        let media_s = (t_media_ms as f64) / 1000.0;
-        let one_way_s = (min_rtt_ms as f64) / 2000.0;
-        let sample = (media_s + rate * one_way_s) - rate * now_s;
+        let now_secs = ms_to_secs(now_ms);
+        let media_s = ms_to_secs(t_media_ms);
+        let one_way_s = ms_to_secs(min_rtt_ms) / 2.0;
+        let sample = (media_s + rate * one_way_s) - rate * now_secs;
 
         let jumped = self
             .filtered_offset_s
@@ -149,17 +153,20 @@ impl SyncController {
 
         // Median of the sliding window rejects isolated Wi-Fi / SCTP delay spikes.
         let mut sorted: Vec<f64> = self.offset_samples.iter().copied().collect();
-        sorted.sort_by(|a, b| a.total_cmp(b));
-        self.filtered_offset_s = Some(sorted[sorted.len() / 2]);
+        sorted.sort_by(f64::total_cmp);
+        if let Some(&median) = sorted.get(sorted.len() >> 1) {
+            self.filtered_offset_s = Some(median);
+        }
     }
 
     /// Current estimated Host media time in seconds at `now_ms`.
+    #[must_use]
     pub fn reference_media_s(&self, now_ms: u64) -> Option<f64> {
         match self.host_state {
             PlayState::Paused => Some(self.host_pause_media_s),
             PlayState::Playing => {
                 let offset = self.filtered_offset_s?;
-                Some((offset + self.host_rate * (now_ms as f64 / 1000.0)).max(0.0))
+                Some((offset + self.host_rate * ms_to_secs(now_ms)).max(0.0))
             }
         }
     }
@@ -167,18 +174,18 @@ impl SyncController {
     /// Run one controller step given local player position `local_media_ms` and `dt_s`.
     pub fn step(&mut self, now_ms: u64, local_media_ms: u64, dt_s: f64) -> Option<SyncAction> {
         let ref_s = self.reference_media_s(now_ms)?;
-        let local_s = (local_media_ms as f64) / 1000.0;
+        let local_s = ms_to_secs(local_media_ms);
         let err_s = local_s - ref_s;
 
         if self.mode == SyncMode::FreeRoam {
             return Some(SyncAction::FreeRoam {
-                delta_ms: (err_s * 1000.0).round() as i64,
+                delta_ms: secs_to_ms_i64(err_s),
             });
         }
 
         if self.host_state == PlayState::Paused {
             let snap = if err_s.abs() > 0.3 {
-                Some((ref_s * 1000.0).round() as u64)
+                Some(secs_to_ms_u64(ref_s))
             } else {
                 None
             };
@@ -190,7 +197,7 @@ impl SyncController {
         if err_s.abs() > self.cfg.hard_seek_threshold_s {
             self.reset_pi();
             return Some(SyncAction::HardSeek {
-                target_media_ms: (ref_s * 1000.0).round() as u64,
+                target_media_ms: secs_to_ms_u64(ref_s),
             });
         }
 
@@ -214,7 +221,47 @@ impl SyncController {
     }
 }
 
+#[allow(clippy::cast_precision_loss)]
+fn ms_to_secs(ms: u64) -> f64 {
+    (ms as f64) / 1000.0
+}
+
+#[allow(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    clippy::cast_precision_loss
+)]
+fn secs_to_ms_u64(secs: f64) -> u64 {
+    if !secs.is_finite() || secs <= 0.0 {
+        return 0;
+    }
+    let ms = (secs * 1000.0).round();
+    if ms >= (u64::MAX as f64) {
+        u64::MAX
+    } else {
+        ms as u64
+    }
+}
+
+#[allow(clippy::cast_possible_truncation, clippy::cast_precision_loss)]
+fn secs_to_ms_i64(secs: f64) -> i64 {
+    if !secs.is_finite() {
+        return 0;
+    }
+    let ms = (secs * 1000.0).round();
+    ms.clamp(i64::MIN as f64, i64::MAX as f64) as i64
+}
+
 #[cfg(test)]
+#[allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::arithmetic_side_effects,
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    clippy::cast_precision_loss
+)]
 mod tests {
     use super::*;
 

@@ -25,8 +25,9 @@ pub struct SegmentBitmap {
 
 impl SegmentBitmap {
     /// Encode a slice of booleans using whichever of `Raw` or `Rle` is smaller.
+    #[must_use]
     pub fn encode(bits: &[bool]) -> Self {
-        let total_bits = bits.len() as u32;
+        let total_bits = u32::try_from(bits.len()).unwrap_or(u32::MAX);
         let raw = encode_raw(bits);
         let rle = encode_rle(bits);
         if rle.len() < raw.len() {
@@ -45,6 +46,12 @@ impl SegmentBitmap {
     }
 
     /// Decode and validate bounds before allocating.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError::InvalidBitmap`] if the wire payload exceeds
+    /// [`MAX_BITMAP_BYTES`], `total_bits` exceeds `max_segments`, or the
+    /// `RAW` / `RLE` payload is malformed or out of bounds.
     pub fn decode(&self, max_segments: u32) -> Result<Vec<bool>, CoreError> {
         if self.data.len() > MAX_BITMAP_BYTES {
             return Err(CoreError::InvalidBitmap("bitmap exceeds 4 KiB wire cap"));
@@ -52,16 +59,24 @@ impl SegmentBitmap {
         if self.total_bits > max_segments {
             return Err(CoreError::InvalidBitmap("total_bits exceeds limit"));
         }
-        let n = self.total_bits as usize;
+        let n = usize::try_from(self.total_bits)
+            .map_err(|_| CoreError::InvalidBitmap("total_bits exceeds usize"))?;
         match self.encoding {
             BitmapEncoding::Raw => {
                 let expected = n.div_ceil(8);
                 if self.data.len() != expected {
                     return Err(CoreError::InvalidBitmap("raw bitmap length mismatch"));
                 }
-                let mut out = vec![false; n];
-                for (i, slot) in out.iter_mut().enumerate() {
-                    *slot = (self.data[i / 8] >> (i % 8)) & 1 == 1;
+                let mut out = Vec::with_capacity(n);
+                for &byte in &self.data {
+                    let mut mask = 1u8;
+                    for _ in 0..8 {
+                        if out.len() == n {
+                            break;
+                        }
+                        out.push((byte & mask) != 0);
+                        mask = mask.wrapping_shl(1);
+                    }
                 }
                 Ok(out)
             }
@@ -72,22 +87,21 @@ impl SegmentBitmap {
                 }
                 let mut out = vec![false; n];
                 let mut prev_end = 0usize;
-                for chunk in chunks {
-                    let start =
-                        u32::from_be_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]) as usize;
-                    let len = u32::from_be_bytes([chunk[4], chunk[5], chunk[6], chunk[7]]) as usize;
+                for &[b0, b1, b2, b3, b4, b5, b6, b7] in chunks {
+                    let start = usize::try_from(u32::from_be_bytes([b0, b1, b2, b3]))
+                        .map_err(|_| CoreError::InvalidBitmap("rle start exceeds usize"))?;
+                    let len = usize::try_from(u32::from_be_bytes([b4, b5, b6, b7]))
+                        .map_err(|_| CoreError::InvalidBitmap("rle len exceeds usize"))?;
                     if len == 0 || start < prev_end {
                         return Err(CoreError::InvalidBitmap("unsorted or empty rle run"));
                     }
                     let end = start
                         .checked_add(len)
                         .ok_or(CoreError::InvalidBitmap("rle run overflow"))?;
-                    if end > n {
+                    let Some(slice) = out.get_mut(start..end) else {
                         return Err(CoreError::InvalidBitmap("rle run out of bounds"));
-                    }
-                    for slot in &mut out[start..end] {
-                        *slot = true;
-                    }
+                    };
+                    slice.fill(true);
                     prev_end = end;
                 }
                 Ok(out)
@@ -97,35 +111,50 @@ impl SegmentBitmap {
 }
 
 fn encode_raw(bits: &[bool]) -> Vec<u8> {
-    let mut out = vec![0u8; bits.len().div_ceil(8)];
-    for (i, &bit) in bits.iter().enumerate() {
-        if bit {
-            out[i / 8] |= 1u8 << (i % 8);
+    let mut out = Vec::with_capacity(bits.len().div_ceil(8));
+    for chunk in bits.chunks(8) {
+        let mut byte = 0u8;
+        let mut mask = 1u8;
+        for &bit in chunk {
+            if bit {
+                byte |= mask;
+            }
+            mask = mask.wrapping_shl(1);
         }
+        out.push(byte);
     }
     out
 }
 
 fn encode_rle(bits: &[bool]) -> Vec<u8> {
     let mut out = Vec::new();
-    let mut i = 0;
-    while i < bits.len() {
-        if !bits[i] {
-            i += 1;
-            continue;
+    let mut run_start: Option<usize> = None;
+
+    for (idx, &bit) in bits.iter().enumerate() {
+        match (run_start, bit) {
+            (None, true) => run_start = Some(idx),
+            (Some(start), false) => {
+                push_rle_run(&mut out, start, idx);
+                run_start = None;
+            }
+            _ => {}
         }
-        let start = i;
-        while i < bits.len() && bits[i] {
-            i += 1;
-        }
-        let len = i - start;
-        out.extend_from_slice(&(start as u32).to_be_bytes());
-        out.extend_from_slice(&(len as u32).to_be_bytes());
+    }
+    if let Some(start) = run_start {
+        push_rle_run(&mut out, start, bits.len());
     }
     out
 }
 
+fn push_rle_run(out: &mut Vec<u8>, start: usize, end: usize) {
+    let start_u32 = u32::try_from(start).unwrap_or(u32::MAX);
+    let len_u32 = u32::try_from(end.saturating_sub(start)).unwrap_or(u32::MAX);
+    out.extend_from_slice(&start_u32.to_be_bytes());
+    out.extend_from_slice(&len_u32.to_be_bytes());
+}
+
 #[cfg(test)]
+#[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
 

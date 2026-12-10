@@ -10,13 +10,14 @@ use crate::types::{
     EncPubKeyBytes, Hash32, PeerId, PublicKeyBytes, RoomId, RoomMode, SignatureBytes, StreamId,
     Term,
 };
+use crate::typestate::UnixMs;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RoomGenesis {
     pub room_id: RoomId,
     pub mode: RoomMode,
     pub creator_pubkey: PublicKeyBytes,
-    pub created_ms: u64,
+    pub created_ms: UnixMs,
     pub signature: Vec<u8>,
 }
 
@@ -50,7 +51,6 @@ pub struct QueueEntry {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum HostAuthorityKind {
     VoteCertificate { cert_hash: Hash32, vote_count: u32 },
-    TakeoverCertificate { claim_hash: Hash32, ack_count: u32 },
     QueueClaim { entry_id: Hash32 },
 }
 
@@ -68,15 +68,15 @@ pub struct HostLease {
 }
 
 impl HostLease {
-    /// Deterministic lease precedence: higher `term`, then more votes/acks,
+    /// Deterministic lease precedence: higher `term`, then more votes,
     /// then lexicographically smallest `lease_hash`.
+    #[must_use]
     pub fn outranks(&self, other: &Self) -> bool {
         if self.term != other.term {
             return self.term > other.term;
         }
         let rank = |a: &HostAuthorityKind| match *a {
             HostAuthorityKind::VoteCertificate { vote_count, .. } => vote_count,
-            HostAuthorityKind::TakeoverCertificate { ack_count, .. } => ack_count,
             HostAuthorityKind::QueueClaim { .. } => 0,
         };
         let r_self = rank(&self.authority);
@@ -103,6 +103,8 @@ pub struct RoomState {
 }
 
 impl RoomState {
+    /// Construct an empty CRDT [`RoomState`] in `mode`.
+    #[must_use]
     pub fn new_empty(mode: RoomMode) -> Self {
         Self {
             mode,
@@ -117,7 +119,7 @@ impl RoomState {
         }
     }
 
-    /// Merge a verified `HostLease` monotonically.
+    /// Merge a verified [`HostLease`] monotonically.
     pub fn merge_lease(&mut self, lease: HostLease) -> bool {
         let should_replace = match &self.current_lease {
             None => true,
@@ -129,7 +131,7 @@ impl RoomState {
         should_replace
     }
 
-    /// Merge a self-signed `PeerSignalKey` (higher `seq` wins).
+    /// Merge a self-signed [`PeerSignalKey`] (higher `seq` wins).
     pub fn merge_signal_key(&mut self, key: PeerSignalKey) -> bool {
         let replace = self
             .signal_keys
@@ -149,11 +151,16 @@ impl RoomState {
     }
 
     /// Check whether a peer is allowed to authenticate (`AUTH`).
+    #[must_use]
     pub fn can_authenticate(&self, pubkey: &PublicKeyBytes) -> bool {
         self.admitted_members.contains(pubkey) && !self.banned_members.contains(pubkey)
     }
 
     /// Add an item to the shared playlist (`COLLABORATIVE` mode only).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError::ModeMismatch`] when called in a `Democratic` room.
     pub fn enqueue(&mut self, entry: QueueEntry) -> Result<(), CoreError> {
         if self.mode != RoomMode::Collaborative {
             return Err(CoreError::ModeMismatch);
@@ -163,6 +170,10 @@ impl RoomState {
     }
 
     /// Remove an item from the shared playlist (`COLLABORATIVE` mode only).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError::ModeMismatch`] when called in a `Democratic` room.
     pub fn dequeue(&mut self, entry_id: Hash32) -> Result<(), CoreError> {
         if self.mode != RoomMode::Collaborative {
             return Err(CoreError::ModeMismatch);
@@ -172,6 +183,7 @@ impl RoomState {
     }
 
     /// Deterministic ordered shared queue (`(lamport, entry_id)`).
+    #[must_use]
     pub fn ordered_queue(&self) -> Vec<&QueueEntry> {
         let mut items: Vec<&QueueEntry> = self
             .queue_added
@@ -187,6 +199,7 @@ impl RoomState {
 pub type RawSig = SignatureBytes;
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::indexing_slicing)]
 mod tests {
     use super::*;
 

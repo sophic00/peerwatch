@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 authors.workspace = true
 license.workspace = true
-description = "Pure Sans-I/O PeerWatch v3 protocol, crypto, CRDT room state, segment Merkle integrity, scheduler, and sync controller (native + wasm32)."
+description = "Pure Sans-I/O PeerWatch v3 protocol, CRDT room state, scheduler, and sync controller (native + wasm32)."
 
 [dependencies]
 blake3.workspace = true
@@ -14,10 +14,21 @@ ciborium.workspace = true
 ed25519-dalek.workspace = true
 hkdf.workspace = true
 hmac.workspace = true
+pw-wire.workspace = true
 serde.workspace = true
 sha2.workspace = true
 thiserror.workspace = true
 x25519-dalek.workspace = true
 
-[lints]
-workspace = true
+[lints.rust]
+unsafe_code = "forbid"
+unreachable_pub = "warn"
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }
+pedantic = { level = "warn", priority = -1 }
+unwrap_used = "warn"
+expect_used = "warn"
+indexing_slicing = "warn"
+panic = "warn"
+arithmetic_side_effects = "warn"
