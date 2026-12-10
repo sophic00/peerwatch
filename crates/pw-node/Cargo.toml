@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 authors.workspace = true
 license.workspace = true
-description = "PeerWatch v3 native Tokio runtime: str0m WebRTC, disk segment store, ffmpeg pipeline, mpv adapter, local web UI server, and signaling client."
+description = "PeerWatch v3 native Tokio runtime: str0m WebRTC, disk segment store, ffmpeg pipeline, local web UI server, and signaling client."
 
 [dependencies]
 axum.workspace = true

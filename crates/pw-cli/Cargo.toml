@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 authors.workspace = true
 license.workspace = true
-description = "PeerWatch v3 CLI binary: native daemon, local web UI launcher, control client, and optional TUI."
+description = "PeerWatch v3 CLI binary: native daemon, local web UI launcher, and doctor diagnostics."
 
 [[bin]]
 name = "peerwatch"

@@ -30,7 +30,6 @@ impl From<ModeArg> for RoomMode {
 #[derive(Debug, Clone, Copy, ValueEnum)]
 enum PlayerArg {
     Web,
-    Mpv,
     Headless,
 }
 
@@ -38,7 +37,6 @@ impl From<PlayerArg> for PlayerMode {
     fn from(value: PlayerArg) -> Self {
         match value {
             PlayerArg::Web => Self::LocalWebUi,
-            PlayerArg::Mpv => Self::Mpv,
             PlayerArg::Headless => Self::Headless,
         }
     }
@@ -64,7 +62,7 @@ enum Commands {
     },
     /// Join a room using a `pw3_...` invite token.
     Join { invite: String },
-    /// Check local ffmpeg, HW encoders, mpv, STUN/TURN, and relay reachability.
+    /// Check local ffmpeg, HW encoders, STUN/TURN, and relay reachability.
     Doctor,
 }
 

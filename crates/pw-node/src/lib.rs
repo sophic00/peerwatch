@@ -4,11 +4,9 @@
 //! - [`transport`]: **`str0m`** Sans-I/O WebRTC (ICE/DTLS/SCTP)
 //! - [`store`]: RAM hot tier + crash-safe segment pack store
 //! - [`media`]: `ffmpeg` remux, HW-accelerated seekable transcode-ahead & WebVTT
-//! - [`player`]: `mpv` JSON-RPC (`observe_property`) + localhost range server
 //! - [`web_server`]: tokenized `127.0.0.1` server hosting the shared `web/` UI
 
 pub mod media;
-pub mod player;
 pub mod store;
 pub mod transport;
 pub mod web_server;
@@ -24,8 +22,6 @@ use pw_core::types::RoomMode;
 pub enum PlayerMode {
     /// Serve the shared `web/` UI + verified fMP4 segments to the user's real browser.
     LocalWebUi,
-    /// Drive an external `mpv` window over JSON-RPC + localhost HTTP range server.
-    Mpv,
     /// Headless seeder / automation daemon with no local video playback.
     Headless,
 }
