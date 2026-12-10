@@ -1,4 +1,4 @@
-//! `pw-relay` — 100% stateless in-memory WebSocket signaling mailbox (`docs/spec/protocol.md §11`).
+//! `pw-relay` — nonpersistent in-memory WebSocket signaling mailbox (`docs/spec/protocol.md §11`).
 //!
 //! Stores zero disk state and zero lobby history. Forwards opaque encrypted
 //! `SignalEnvelope` and `InviteEnvelope` frames between online channel aliases.
@@ -7,14 +7,14 @@ use std::net::SocketAddr;
 
 use axum::{Router, routing::get};
 use clap::Parser;
-use pw_core::types::{MAX_RELAY_FRAME, PROTOCOL_VERSION};
+use pw_wire::types::{MAX_RELAY_FRAME, PROTOCOL_VERSION};
 use tracing_subscriber::EnvFilter;
 
 #[derive(Debug, Parser)]
 #[command(
     name = "pw-relay",
     version,
-    about = "Stateless PeerWatch v3 signaling relay"
+    about = "Nonpersistent PeerWatch v3 signaling relay"
 )]
 struct RelayCli {
     #[arg(long, default_value = "127.0.0.1:7878")]
