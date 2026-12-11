@@ -56,4 +56,58 @@ pub enum WireError {
     BlockLengthMismatch { expected: usize, actual: usize },
     #[error("merkle proof verification failed")]
     InvalidMerkleProof,
+    #[error("wire frame size {actual} bytes exceeds maximum {max} bytes")]
+    FrameTooLarge { actual: usize, max: usize },
+    #[error("unexpected end of CBOR input")]
+    CborUnexpectedEof,
+    #[error("CBOR nesting depth exceeds maximum {max}")]
+    CborDepthExceeded { max: usize },
+    #[error("CBOR collection length {len} exceeds maximum {max}")]
+    CborCollectionTooLarge { len: usize, max: usize },
+    #[error("CBOR byte/text string length {len} exceeds maximum {max}")]
+    CborStringTooLarge { len: usize, max: usize },
+    #[error("non-canonical CBOR encoding: {reason}")]
+    CborNonCanonical { reason: &'static str },
+    #[error("invalid UTF-8 in CBOR text string")]
+    CborInvalidUtf8,
+    #[error("trailing bytes after CBOR root item: {remaining} byte(s)")]
+    CborTrailingBytes { remaining: usize },
+    #[error("CBOR serialization error: {0}")]
+    CborEncode(String),
+    #[error("CBOR deserialization error: {0}")]
+    CborDecode(String),
+    #[error("unsupported protocol version: expected {expected}, got {actual}")]
+    UnsupportedVersion { expected: u32, actual: u32 },
+    #[error(
+        "invalid signed envelope flags ({flags:#x}): has_author={has_author}, has_sig={has_sig}"
+    )]
+    InvalidSignedFlags {
+        flags: u64,
+        has_author: bool,
+        has_sig: bool,
+    },
+}
+
+impl WireError {
+    /// Map this wire error to the normative `BYE` disconnect code (`PW_*`).
+    #[must_use]
+    pub const fn bye_code(&self) -> ByeCode {
+        match self {
+            Self::FrameTooLarge { .. } => ByeCode::EnvelopeTooLarge,
+            Self::UnsupportedVersion { .. } => ByeCode::VersionMismatch,
+            Self::CborUnexpectedEof
+            | Self::CborDepthExceeded { .. }
+            | Self::CborCollectionTooLarge { .. }
+            | Self::CborStringTooLarge { .. }
+            | Self::CborNonCanonical { .. }
+            | Self::CborInvalidUtf8
+            | Self::CborTrailingBytes { .. }
+            | Self::CborDecode(_) => ByeCode::CborInvalid,
+            Self::InvalidSignedFlags { .. }
+            | Self::BlockOutOfRange { .. }
+            | Self::BlockLengthMismatch { .. }
+            | Self::InvalidMerkleProof => ByeCode::ProtocolViolation,
+            Self::CborEncode(_) => ByeCode::Internal,
+        }
+    }
 }

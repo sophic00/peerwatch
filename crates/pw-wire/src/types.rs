@@ -1,6 +1,6 @@
 //! Normative v3 identifiers, wire constants, and capability types.
 
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 /// Protocol major version (`docs/spec/protocol.md`).
 pub const PROTOCOL_VERSION: u32 = 3;
@@ -51,16 +51,52 @@ pub type ChannelId = [u8; 32];
 pub type Term = u64;
 
 /// Stable random 128-bit room identifier (genesis-pinned in v3).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct RoomId(pub [u8; 16]);
 
+impl Serialize for RoomId {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        crate::cbor::fixed_bytes::serialize(&self.0, serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for RoomId {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        crate::cbor::fixed_bytes::deserialize(deserializer).map(Self)
+    }
+}
+
 /// Stable random 128-bit stream identifier (fixed at proposal/queue time).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct StreamId(pub [u8; 16]);
 
+impl Serialize for StreamId {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        crate::cbor::fixed_bytes::serialize(&self.0, serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for StreamId {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        crate::cbor::fixed_bytes::deserialize(deserializer).map(Self)
+    }
+}
+
 /// Peer identity hash (`BLAKE3("pw-peer-v3" || ed25519_pubkey)`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct PeerId(pub Hash32);
+
+impl Serialize for PeerId {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        crate::cbor::fixed_bytes::serialize(&self.0, serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for PeerId {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        crate::cbor::fixed_bytes::deserialize(deserializer).map(Self)
+    }
+}
 
 impl PeerId {
     /// Derive a [`PeerId`] from an Ed25519 public key.
@@ -154,6 +190,7 @@ pub struct SegmentEntry {
     pub t_start_ms: u64,
     pub t_end_ms: u64,
     pub byte_len: u32,
+    #[serde(with = "crate::cbor::fixed_bytes")]
     pub segment_root: Hash32,
 }
 
