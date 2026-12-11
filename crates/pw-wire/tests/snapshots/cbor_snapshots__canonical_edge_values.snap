@@ -1,0 +1,5 @@
+---
+source: crates/pw-wire/tests/cbor_snapshots.rs
+expression: "common::vector_canonical_edge_values()"
+---
+a800a26161f56162f40af61818fb3ff199999999999a20f93e003818fa47c35000617af98000626161f97e0082010244deadbeef

@@ -1,0 +1,5 @@
+---
+source: crates/pw-wire/tests/cbor_snapshots.rs
+expression: "common::vector_segment_entry()"
+---
+a568627974655f6c656e1a0010000068745f656e645f6d731a00029fe0697365675f696e646578182a6a745f73746172745f6d731a000290406c7365676d656e745f726f6f745820abababababababababababababababababababababababababababababababab
