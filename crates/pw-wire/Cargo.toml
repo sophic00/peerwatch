@@ -9,8 +9,16 @@ description = "Canonical CBOR framing, signed envelopes, Merkle integrity, wire 
 [dependencies]
 blake3.workspace = true
 bytes.workspace = true
+ciborium.workspace = true
 serde.workspace = true
 thiserror.workspace = true
+
+[target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
+hegeltest.workspace = true
+insta.workspace = true
+
+[target.'cfg(target_arch = "wasm32")'.dev-dependencies]
+wasm-bindgen-test.workspace = true
 
 [lints.rust]
 unsafe_code = "forbid"

@@ -24,3 +24,6 @@ crates/pw-app/gen/schemas
 
 # OS
 .DS_Store
+
+# Hegel failing-example replay cache
+.hegel/
