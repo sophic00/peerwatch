@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 use crate::cbor::{
     DecodeLimits, decode_canonical, encode_canonical, encode_canonical_bounded, validate_canonical,
 };
+use crate::crypto::{SigningKeyPair, concat_parts, verify_ed25519};
 use crate::errors::WireError;
 use crate::types::{
     MAX_MAX_ENVELOPE, MIN_MAX_ENVELOPE, PROTOCOL_VERSION, PublicKeyBytes, RoomId, SignatureBytes,
@@ -15,7 +16,7 @@ use crate::types::{
 };
 
 /// Domain prefix for outer [`Envelope`] Ed25519 signatures.
-pub const ENVELOPE_SIG_DOMAIN: &[u8] = b"pw-envelope-v3";
+pub const ENVELOPE_SIG_DOMAIN: &[u8] = crate::crypto::domain::ENVELOPE;
 
 /// Bit 0: envelope carries an Ed25519 `author` + `sig`.
 pub const ENVELOPE_FLAG_SIGNED: u64 = 1 << 0;
@@ -110,12 +111,7 @@ impl Envelope {
         Ok(())
     }
 
-    /// Build `"pw-envelope-v3" || canonical(Envelope without sig)`.
-    ///
-    /// # Errors
-    ///
-    /// Propagates canonical CBOR encoding errors from [`encode_canonical`].
-    pub fn signing_preimage(&self) -> Result<Vec<u8>, WireError> {
+    fn signable_cbor_bytes(&self) -> Result<Vec<u8>, WireError> {
         let signable = EnvelopeSignable {
             v: self.v,
             t: self.t,
@@ -126,11 +122,50 @@ impl Envelope {
             seq: self.seq,
             payload: &self.payload,
         };
-        let canonical = encode_canonical(&signable)?;
-        let mut out = Vec::with_capacity(ENVELOPE_SIG_DOMAIN.len().saturating_add(canonical.len()));
-        out.extend_from_slice(ENVELOPE_SIG_DOMAIN);
-        out.extend_from_slice(&canonical);
-        Ok(out)
+        encode_canonical(&signable)
+    }
+
+    /// Build `"pw-envelope-v3" || canonical(Envelope without sig)`.
+    ///
+    /// # Errors
+    ///
+    /// Propagates canonical CBOR encoding errors from [`encode_canonical`].
+    pub fn signing_preimage(&self) -> Result<Vec<u8>, WireError> {
+        Ok(concat_parts(
+            ENVELOPE_SIG_DOMAIN,
+            &[&self.signable_cbor_bytes()?],
+        ))
+    }
+
+    /// Mark this envelope as signed, set `author` to `keypair.public_key()`, and
+    /// populate `sig` with `Ed25519(sk, "pw-envelope-v3" || canonical(without sig))`.
+    ///
+    /// # Errors
+    ///
+    /// Propagates canonical CBOR encoding errors from [`encode_canonical`].
+    pub fn sign(&mut self, keypair: &SigningKeyPair) -> Result<(), WireError> {
+        self.flags |= ENVELOPE_FLAG_SIGNED;
+        self.author = Some(keypair.public_key());
+        let canonical = self.signable_cbor_bytes()?;
+        self.sig = Some(keypair.sign(ENVELOPE_SIG_DOMAIN, &canonical));
+        Ok(())
+    }
+
+    /// Validate envelope header flags and strictly verify the outer Ed25519
+    /// signature over `"pw-envelope-v3" || canonical(without sig)`.
+    ///
+    /// # Errors
+    ///
+    /// Returns header validation errors, [`WireError::MissingSignature`] if
+    /// unsigned, canonical CBOR encoding errors, [`WireError::InvalidPublicKey`],
+    /// or [`WireError::InvalidSignature`].
+    pub fn verify_signature(&self) -> Result<(), WireError> {
+        self.validate_header()?;
+        let (Some(author), Some(sig)) = (self.author.as_ref(), self.sig.as_ref()) else {
+            return Err(WireError::MissingSignature);
+        };
+        let canonical = self.signable_cbor_bytes()?;
+        verify_ed25519(author, ENVELOPE_SIG_DOMAIN, &canonical, sig)
     }
 
     /// Encode a typed message payload into bounded canonical CBOR [`Bytes`].
@@ -195,7 +230,7 @@ pub fn negotiate_max_envelope(local: usize, remote: usize) -> Option<usize> {
 }
 
 #[cfg(test)]
-#[allow(clippy::expect_used)]
+#[allow(clippy::expect_used, clippy::indexing_slicing)]
 mod tests {
     use super::*;
     use crate::cbor::decode_canonical_default;
@@ -313,6 +348,40 @@ mod tests {
             decode_canonical_default::<RoomId>(&bad_room_bytes),
             Err(WireError::CborDecode(_))
         ));
+    }
+
+    #[test]
+    fn envelope_sign_and_verify_roundtrip_and_tamper_rejection() {
+        let kp = SigningKeyPair::from_bytes(&[0x44u8; 32]);
+        let mut env = sample_unsigned_envelope();
+        assert_eq!(env.verify_signature(), Err(WireError::MissingSignature));
+
+        env.seq = Some(1);
+        env.sign(&kp).expect("sign envelope");
+        assert!(env.is_signed());
+        assert_eq!(env.author, Some(kp.public_key()));
+        env.verify_signature().expect("verify signed envelope");
+
+        let mut tampered_seq = env.clone();
+        tampered_seq.seq = Some(2);
+        assert_eq!(
+            tampered_seq.verify_signature(),
+            Err(WireError::InvalidSignature)
+        );
+
+        let mut tampered_payload = env.clone();
+        tampered_payload.payload = Bytes::from_static(&[0xf6]);
+        assert_eq!(
+            tampered_payload.verify_signature(),
+            Err(WireError::InvalidSignature)
+        );
+
+        let mut tampered_sig = env;
+        tampered_sig.sig.as_mut().expect("signed")[0] ^= 0x80;
+        assert_eq!(
+            tampered_sig.verify_signature(),
+            Err(WireError::InvalidSignature)
+        );
     }
 
     #[test]

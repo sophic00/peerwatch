@@ -3,6 +3,8 @@
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+use crate::types::RoomId;
+
 /// Protocol disconnect codes carried in `BYE` (`PW_*`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[repr(u16)]
@@ -86,6 +88,26 @@ pub enum WireError {
         has_author: bool,
         has_sig: bool,
     },
+    #[error("invalid Ed25519 public key")]
+    InvalidPublicKey,
+    #[error("Ed25519 signature verification failed")]
+    InvalidSignature,
+    #[error("HMAC-SHA256 verification failed")]
+    InvalidMac,
+    #[error("X25519 shared secret is non-contributory")]
+    NonContributoryKey,
+    #[error("XChaCha20-Poly1305 encryption failed")]
+    AeadEncryptFailed,
+    #[error("XChaCha20-Poly1305 decryption or authentication failed")]
+    AeadDecryptFailed,
+    #[error("HKDF key derivation failed")]
+    KeyDerivationFailed,
+    #[error("signing keypair does not match body signer_pubkey")]
+    SignerKeyMismatch,
+    #[error("genesis-pinned room_id mismatch: expected {expected:?}, got {actual:?}")]
+    GenesisRoomIdMismatch { expected: RoomId, actual: RoomId },
+    #[error("envelope is unsigned or missing author/signature")]
+    MissingSignature,
 }
 
 impl WireError {
@@ -103,11 +125,21 @@ impl WireError {
             | Self::CborInvalidUtf8
             | Self::CborTrailingBytes { .. }
             | Self::CborDecode(_) => ByeCode::CborInvalid,
+            Self::InvalidPublicKey | Self::InvalidSignature | Self::InvalidMac => {
+                ByeCode::AuthFailed
+            }
             Self::InvalidSignedFlags { .. }
             | Self::BlockOutOfRange { .. }
             | Self::BlockLengthMismatch { .. }
-            | Self::InvalidMerkleProof => ByeCode::ProtocolViolation,
-            Self::CborEncode(_) => ByeCode::Internal,
+            | Self::InvalidMerkleProof
+            | Self::NonContributoryKey
+            | Self::AeadDecryptFailed
+            | Self::SignerKeyMismatch
+            | Self::GenesisRoomIdMismatch { .. }
+            | Self::MissingSignature => ByeCode::ProtocolViolation,
+            Self::CborEncode(_) | Self::AeadEncryptFailed | Self::KeyDerivationFailed => {
+                ByeCode::Internal
+            }
         }
     }
 }

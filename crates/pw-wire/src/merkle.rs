@@ -1,24 +1,18 @@
 //! Domain-separated BLAKE3 block hashing and per-segment Merkle trees
 //! (`docs/spec/protocol.md §3.1, §6.6`).
 
+use crate::crypto::{blake3_domain, domain};
 use crate::types::{BLOCK_SIZE, Hash32};
 
 /// Compute `BLAKE3("pw-block-v3" || block_bytes)`.
 #[must_use]
 pub fn hash_block(bytes: &[u8]) -> Hash32 {
-    let mut hasher = blake3::Hasher::new();
-    hasher.update(b"pw-block-v3");
-    hasher.update(bytes);
-    *hasher.finalize().as_bytes()
+    blake3_domain(domain::BLOCK, &[bytes])
 }
 
 /// Compute `BLAKE3("pw-merkle-v3" || left || right)`.
 fn hash_pair(left: &Hash32, right: &Hash32) -> Hash32 {
-    let mut hasher = blake3::Hasher::new();
-    hasher.update(b"pw-merkle-v3");
-    hasher.update(left);
-    hasher.update(right);
-    *hasher.finalize().as_bytes()
+    blake3_domain(domain::MERKLE, &[left, right])
 }
 
 /// Slice a segment into <= 32 KiB blocks and compute every leaf hash.

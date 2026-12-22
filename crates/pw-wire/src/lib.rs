@@ -3,6 +3,7 @@
 //! typestates for `PeerWatch` v3 (`native` + `wasm32`).
 
 pub mod cbor;
+pub mod crypto;
 pub mod envelope;
 pub mod errors;
 pub mod merkle;

@@ -46,6 +46,10 @@ pub type Hash32 = [u8; 32];
 pub type PublicKeyBytes = [u8; 32];
 pub type EncPubKeyBytes = [u8; 32];
 pub type SignatureBytes = [u8; 64];
+pub type Nonce24 = [u8; 24];
+pub type InviteId = [u8; 16];
+pub type AuthNonce = [u8; 32];
+pub type Mac32 = [u8; 32];
 pub type Alias = [u8; 16];
 pub type ChannelId = [u8; 32];
 pub type Term = u64;
@@ -63,6 +67,14 @@ impl Serialize for RoomId {
 impl<'de> Deserialize<'de> for RoomId {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         crate::cbor::fixed_bytes::deserialize(deserializer).map(Self)
+    }
+}
+
+impl RoomId {
+    /// Derive the genesis-pinned [`RoomId`] from canonical `RoomGenesisBody` bytes.
+    #[must_use]
+    pub fn from_genesis_bytes(raw_genesis_body: &[u8]) -> Self {
+        crate::crypto::derive_room_id(raw_genesis_body)
     }
 }
 
@@ -102,10 +114,7 @@ impl PeerId {
     /// Derive a [`PeerId`] from an Ed25519 public key.
     #[must_use]
     pub fn from_pubkey(pubkey: &PublicKeyBytes) -> Self {
-        let mut hasher = blake3::Hasher::new();
-        hasher.update(b"pw-peer-v3");
-        hasher.update(pubkey);
-        Self(*hasher.finalize().as_bytes())
+        crate::crypto::derive_peer_id(pubkey)
     }
 
     /// Short hex prefix for human-readable logs (`pw:<8 hex chars>…`).
