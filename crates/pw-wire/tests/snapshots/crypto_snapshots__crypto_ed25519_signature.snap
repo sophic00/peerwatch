@@ -1,0 +1,7 @@
+---
+source: crates/pw-wire/tests/crypto_snapshots.rs
+expression: "common::vector_crypto_ed25519_signature()"
+---
+pubkey=8a88e3dd7409f195fd52db2d3cba5d72ca6709bf1d94121bf3748801b40f6f5c
+peer_id=864db2f88cce70577a5e0766fab0e834146872113a862cde3a085274a1c5e952
+sig=194cd5a8ba8a86d4deff9ba20a4c30a90d62c91a6246cb6f350b0519e3defe47bbb36645b1598cbc8922b1c7eeaebf4efe8be2df7a674314ed7a36f770e3460b

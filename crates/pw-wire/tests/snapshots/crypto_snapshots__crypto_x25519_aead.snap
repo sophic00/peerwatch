@@ -1,0 +1,8 @@
+---
+source: crates/pw-wire/tests/crypto_snapshots.rs
+expression: "common::vector_crypto_x25519_aead()"
+---
+eph_pub=7b4e909bbe7ffe44c465a220037d608ee35897d31ef972f07f74892cb0f73f13
+recipient_pub=0faa684ed28867b97f4a6a2dee5df8ce974e76b7018e3f22a1c4cf2678570f20
+nonce=333333333333333333333333333333333333333333333333
+ciphertext=1c2517ff03a1b594fe0512a44d0a5a627ad887da81c22de68ca9cb70ea34ec1192ed07c95abf11c2
