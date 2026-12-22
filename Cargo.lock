@@ -1489,12 +1489,20 @@ version = "0.1.0"
 dependencies = [
  "blake3",
  "bytes",
+ "chacha20poly1305",
  "ciborium",
+ "ed25519-dalek",
  "hegeltest",
+ "hkdf",
+ "hmac",
  "insta",
  "serde",
+ "sha2",
+ "subtle",
  "thiserror",
  "wasm-bindgen-test",
+ "x25519-dalek",
+ "zeroize",
 ]
 
 [[package]]
