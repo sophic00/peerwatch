@@ -7,5 +7,6 @@ pub mod crypto;
 pub mod envelope;
 pub mod errors;
 pub mod merkle;
+pub mod signed;
 pub mod types;
 pub mod typestate;
